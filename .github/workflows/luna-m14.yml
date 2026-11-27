@@ -12,7 +12,7 @@ jobs:
       - name: Fetch SDK37 source (no firmware or upstream scripts executed)
         run: git clone --depth 1 --branch seventeen https://github.com/devcore94/MonsterROM.git upstream
       - name: Generate M14 and A17 candidate configs
-        run: python3 luna/adapt.py --source upstream --out LUNA_ADAPTER
+        run: python3 adapt.py --source upstream --out LUNA_ADAPTER
       - uses: actions/upload-artifact@v4
         with:
           name: LUNA_M14_SDK37_SOURCE_ADAPTER_NOT_FLASHABLE
