@@ -1,0 +1,20 @@
+name: LUNA M14 Android 17 Source Adapter
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch SDK37 source (no firmware or upstream scripts executed)
+        run: git clone --depth 1 --branch seventeen https://github.com/devcore94/MonsterROM.git upstream
+      - name: Generate M14 and A17 candidate configs
+        run: python3 luna/adapt.py --source upstream --out LUNA_ADAPTER
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LUNA_M14_SDK37_SOURCE_ADAPTER_NOT_FLASHABLE
+          path: LUNA_ADAPTER/
+          if-no-files-found: error
