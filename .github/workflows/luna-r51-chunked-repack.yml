@@ -1,0 +1,108 @@
+name: LUNA R5.1 Chunked EROFS Candidate Build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  repack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Install verified-generation EROFS tools
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y lz4 erofs-utils git build-essential autoconf automake libtool pkg-config uuid-dev liblz4-dev liblzma-dev libzstd-dev zlib1g-dev libssl-dev
+          git clone --depth 1 --branch v1.9.4 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git "$RUNNER_TEMP/erofs-src"
+          cd "$RUNNER_TEMP/erofs-src"
+          autoreconf -fi
+          ./configure --prefix="$RUNNER_TEMP/erofs-new" --enable-lz4 --enable-lzma
+          make -j2
+          make install
+          echo "$RUNNER_TEMP/erofs-new/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/erofs-new/sbin" >> "$GITHUB_PATH"
+          find "$RUNNER_TEMP/erofs-new" -name fsck.erofs -type f
+          cd "$GITHUB_WORKSPACE"
+          python3 -m venv "$RUNNER_TEMP/luna-venv"
+          "$RUNNER_TEMP/luna-venv/bin/pip" install asgard-fus==4.2.3
+          df -h "$RUNNER_TEMP"
+      - name: Rebuild and verify donor System and Product images
+        run: |
+          export PATH="$RUNNER_TEMP/luna-venv/bin:$PATH"
+          "$RUNNER_TEMP/luna-venv/bin/python" - <<'PYLUNA'
+          SPECS_JSON='{"target": {"model": "SM-M146B", "csc": "TUR", "build": "M146BXXSFDZI1", "platform": "erd8535", "sdk": "35", "vendor_sdk": "33", "first_api": "33", "board_first_api": "33", "super_sha256": "285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b", "partitions": {"system": {"size": 5517877248, "sha256": "09aef060768c986bd2ac0d05cd16b05205fa9e1eed7b09274cfdf93f4c673062", "filesystem": "erofs"}, "odm": {"size": 1396736, "sha256": "8369e600534fcb7bcfe59a2ffbc5136cf818c3c76f3b38e127af417befa8756d", "filesystem": "erofs"}, "product": {"size": 1646886912, "sha256": "48a4b1f9946ae5db6d58575218625610dac68a689674cf2eb04f27788ed82355", "filesystem": "erofs"}, "system_dlkm": {"size": 348160, "sha256": "2f87c5210df1ccfd21e009c28d4d9b72d4b04843810b4c638aaa7670d920f9fa", "filesystem": "erofs"}, "vendor": {"size": 685383680, "sha256": "84c452357d52ffc5e8975a970fb505fa3eb4ef34e00fbdc6e9ec53dade865083", "filesystem": "erofs"}, "vendor_dlkm": {"size": 348160, "sha256": "c53d4035671c89f8d80cdbb5848f163f785a29b580dd863fe130abe47bb7d6a2", "filesystem": "erofs"}}, "csc_build": "M146BOJMFDZI1", "md5": "db63b89c62c6506e911a54f8ea59a1f2"}, "donor": {"model": "SM-A176B", "csc": "TUR", "build": "A176BXXU8DZJ5", "platform": "erd8535", "sdk": "37", "vendor_sdk": "33", "first_api": "35", "board_first_api": "33", "super_sha256": "e1f11c320a110e20fa3cd0a0dc45e7449b2cc2bef4b985503f804e6844a36ee4", "partitions": {"system": {"size": 6187302912, "sha256": "154d27141dc35ae3a0ae3d66f21f80372181526b68706cc6ab25a80814f3d3e7", "filesystem": "erofs"}, "odm": {"size": 1400832, "sha256": "78aa4cc76277750f4ac61526fb115cbcaf5286a46b031449e4474ca921dec8a7", "filesystem": "erofs"}, "product": {"size": 2391171072, "sha256": "f3f5b1e77f9616e5d52792d899fc36443706a2087dbc79505f5d95a50554d968", "filesystem": "erofs"}, "system_dlkm": {"size": 348160, "sha256": "deeb8db6a3c1d75530d04d1bf6efa9dd0e2ccd849f793d75692b39b4c60859f4", "filesystem": "erofs"}, "vendor": {"size": 672333824, "sha256": "ea07dbb883bb85472354daaf9048c865ad17cd79921f27df234ecdfd7e8f2962", "filesystem": "erofs"}, "vendor_dlkm": {"size": 348160, "sha256": "6b0a07917a4e42a31df5932e2d31a8bb547da77a27735bb4b25f30cb5d8f7ecb", "filesystem": "erofs"}}, "csc_build": "A176BOXM8DZJ5", "md5": "632d2cdc1bb658270e2dcf5a44441e07"}}'
+          ENGINE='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'
+          HELPER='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'
+          import os,sys,json,shutil,subprocess,hashlib,pathlib,zipfile,base64,zlib,re
+          P=pathlib.Path
+          s=json.loads(SPECS_JSON)['donor']; target=json.loads(SPECS_JSON)['target']
+          root=P(os.environ['RUNNER_TEMP'])/'luna-r51';root.mkdir()
+          result=P.cwd()/'LUNA_R51';result.mkdir(exist_ok=True)
+          report={'status':'IN_PROGRESS_NOT_FLASHABLE','flashable':False,'build':s['build'],'partitions':{},'errors':[],'limit_bytes':8283750400,'note':'Unmodified donor data; no hardware/framework patches, no super or installer. Only report uploaded.'}
+          def need(x,m):
+              if not x:raise RuntimeError(m)
+          def digest(path,algo='sha256'):
+              with path.open('rb') as f:return hashlib.file_digest(f,algo).hexdigest()
+          def run(*a):subprocess.run(list(map(str,a)),check=True)
+          def save():(result/'report.json').write_text(json.dumps(report,indent=2)+'\n')
+          def main():
+              need(shutil.disk_usage(root).free>=38*2**30,'Need at least 38 GiB free before download')
+              (root/'luna_engine.py').write_bytes(zlib.decompress(base64.b64decode(ENGINE)))
+              helper=root/'verify.py';helper.write_bytes(zlib.decompress(base64.b64decode(HELPER)))
+              run('sudo','env','PATH='+os.environ['PATH'],'/usr/bin/python3',helper,'--smoke',root/'smoke')
+              report['chunked_fixture']='PASS';save()
+              sys.path.insert(0,str(root));import luna_engine as e
+              cache=root/'firmware';cache.mkdir();build=s['build']
+              full='/'.join([build,s['csc_build'],build,build]);run('asgard','download',s['model'],'TUR','--firmware',full,'--decrypt','--resume','--threads','3','-o',cache)
+              hits=[]
+              for f in cache.rglob('*.zip'):
+                  try:
+                      with zipfile.ZipFile(f) as z:
+                          if any(P(n).name.startswith('AP_'+build) for n in z.namelist()):hits.append(f)
+                  except zipfile.BadZipFile:pass
+              need(len(hits)==1,'Exact firmware not uniquely found');fw=hits[0]
+              need(digest(fw,'md5')==s['md5'],'Firmware MD5 mismatch')
+              work=root/'work';work.mkdir();superimg,_=e.get_super(fw,work,build);fw.unlink()
+              with superimg.open('rb') as f:sparse=f.read(4)==b'\x3a\xff\x26\xed'
+              if sparse:
+                  raw=work/'super.raw.img';e.sparse(superimg,raw);superimg.unlink();superimg=raw
+              need(digest(superimg)==s['super_sha256'],'Super SHA256 mismatch');report['super_sha256']=s['super_sha256'];save()
+              lp=e.inspect_lp(superimg);parts=lp['slots'][0]['partitions']
+              for part in ('product','system'):
+                  hits=[x for x in parts if x['size'] and re.sub(r'_[ab]$','',x['name'])==part]
+                  need(len(hits)==1,'Partition not uniquely found: '+part);item=hits[0]
+                  img=work/(part+'.img')
+                  with superimg.open('rb') as f,img.open('xb') as out:
+                      for extent in item['extents']:
+                          n=extent['sectors']*e.SECTOR
+                          if extent['type']==1:out.seek(n,1)
+                          else:f.seek(extent['target']*e.SECTOR);e.transfer(f,out,n)
+                      out.truncate(item['size'])
+                  need(img.stat().st_size==s['partitions'][part]['size'] and digest(img)==s['partitions'][part]['sha256'],'Partition mismatch '+part)
+              superimg.unlink()
+              for part in ('product','system'):
+                  img=work/(part+'.img')
+                  wd=work/(part+'-verify');wd.mkdir();dst=work/(part+'-candidate.img')
+                  cmd=list(map(str,('sudo','env','PATH='+os.environ['PATH'],'/usr/bin/python3',helper,img,dst,wd)))
+                  with (result/(part+'-verify.log')).open('w') as log, subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace',bufsize=1) as proc:
+                      for line in proc.stdout:
+                          print(line,end='',flush=True);log.write(line)
+                      need(proc.wait()==0,part+' verification failed; see '+part+'-verify.log')
+                  report['partitions'][part]=json.loads((wd/'verified.json').read_text());save()
+                  # No large firmware binaries uploaded to public repository artifacts.
+                  run('sudo','rm','-f',dst);img.unlink()
+              fixed=sum(v['size'] for k,v in target['partitions'].items() if k not in ('system','product'))
+              total=fixed+sum(v['allocated_bytes'] for v in report['partitions'].values())
+              report.update(status='REPACK_VERIFIED_NOT_FLASHABLE',fixed_target_bytes=fixed,combined_bytes=total,margin_bytes=report['limit_bytes']-total,capacity_pass=total<=report['limit_bytes'])
+          try:main()
+          except Exception as ex:
+              report.update(status='STOPPED_NOT_FLASHABLE');report['errors'].append(str(ex));raise
+          finally:
+              save();print(json.dumps(report,indent=2),flush=True)
+          PYLUNA
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: LUNA-R51-REPACK-REPORT
+          path: LUNA_R51/
+          if-no-files-found: warn
