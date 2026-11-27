@@ -1,0 +1,827 @@
+name: LUNA OS 2.0 - S24 FE 8.5 M14 integrated candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      LUNA_CODE: ${{ runner.temp }}/luna85-code
+      LUNA_RESULT: ${{ github.workspace }}/LUNA85_FULL_RESULT
+      LUNA_RAW: ${{ runner.temp }}/luna85-stock-raw
+    steps:
+      - name: Install pinned tools and free space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-pil fonts-dejavu-core acl attr fuse3 apksigner e2fsprogs lz4 erofs-utils git build-essential autoconf automake libtool pkg-config uuid-dev liblz4-dev liblzma-dev libzstd-dev zlib1g-dev libssl-dev
+          git clone --depth 1 --branch v1.9.4 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git "$RUNNER_TEMP/erofs-src"
+          cd "$RUNNER_TEMP/erofs-src"
+          autoreconf -fi
+          ./configure --prefix="$RUNNER_TEMP/erofs-new" --enable-lz4 --enable-lzma
+          make -j2
+          make install
+          echo "$RUNNER_TEMP/erofs-new/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/erofs-new/sbin" >> "$GITHUB_PATH"
+          find "$RUNNER_TEMP/erofs-new" -name fsck.erofs -type f
+          cd "$GITHUB_WORKSPACE"
+          python3 -m venv "$RUNNER_TEMP/luna-venv"
+          "$RUNNER_TEMP/luna-venv/bin/pip" install asgard-fus==4.2.3
+          df -h "$RUNNER_TEMP"
+
+          curl --fail --location --retry 3 https://github.com/iBotPeaches/Apktool/releases/download/v2.12.1/apktool_2.12.1.jar -o "$RUNNER_TEMP/apktool.jar"
+          java -jar "$RUNNER_TEMP/apktool.jar" --version
+          sha256sum "$RUNNER_TEMP/apktool.jar"
+      - name: Create modules and LUNA animation assets
+        run: |
+          set -euo pipefail
+          mkdir -p "$LUNA_RESULT" "$LUNA_CODE"
+          cat > "$LUNA_CODE/luna_engine.py" <<'LUNA_FILE_LUNA_ENGINE_PY'
+          #!/usr/bin/env python3
+          """LUNA Engine 0.1: independent offline Samsung firmware intake and partition analysis.
+          No device access, no flashing, no automatic deletion or firmware modification.
+          """
+          import argparse, hashlib, json, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, zipfile, xml.etree.ElementTree as ET
+          from pathlib import Path
+          CHUNK=8*1024*1024
+          SECTOR=512
+          MAX=64*1024**3
+          PROFILE={'target':'SM-M146B','target_build':'M146BXXSFDZI1','donor':'SM-S721B','donor_build':'S721BXXSEDZI1','ram_gb':4,'android':16,'one_ui':'8.5'}
+
+          def require(b,msg):
+              if not b: raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).digest()
+          def digest(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def readn(f,n):
+              b=f.read(n);require(len(b)==n,'Unexpected EOF');return b
+          def transfer(f,o,n):
+              while n:
+                  b=readn(f,min(CHUNK,n));o.write(b);n-=len(b)
+          def name(b):
+              s=b.split(b'\0',1)[0].decode('ascii');require(bool(re.fullmatch(r'[a-zA-Z0-9_.-]+',s)) and s not in ('.','..'),'Invalid LP name');return s
+
+          def sparse(src,dst):
+              with src.open('rb') as f:
+                  header=readn(f,28); magic,major,minor,fh,ch,bs,blocks,count,crc=struct.unpack('<I4H4I',header)
+                  require(magic==0xed26ff3a and major==1 and 28<=fh<=4096 and 12<=ch<=4096 and bs>0 and bs%4==0 and 0<bs*blocks<=MAX and count<=10000000,'Invalid sparse header')
+                  readn(f,fh-28);written=0
+                  with dst.open('xb') as o:
+                      for i in range(count):
+                          typ,_,n,total=struct.unpack('<2H2I',readn(f,12));readn(f,ch-12);size=n*bs
+                          require(total>=ch and written+size<=bs*blocks,'Invalid sparse chunk');payload=total-ch
+                          if typ==0xcac1: require(payload==size,'RAW size');transfer(f,o,size)
+                          elif typ==0xcac2:
+                              require(payload==4,'FILL size');pattern=readn(f,4);b=pattern*(CHUNK//4);remaining=size
+                              while remaining:
+                                  k=min(remaining,len(b));o.write(b[:k]);remaining-=k
+                          elif typ==0xcac3:require(payload==0,'DONT_CARE size');o.seek(size,1)
+                          elif typ==0xcac4:require(payload==4 and n==0,'CRC size');readn(f,4)
+                          else:raise ValueError('Unknown sparse chunk')
+                          written+=size
+                      require(written==bs*blocks,'Sparse total mismatch');o.truncate(written)
+              # Sparse CRC fields are not independently checked; raw SHA-256 recorded below.
+
+          def get_super(src,out,build):
+              src=src.resolve();require(src.is_file(),'Input not found: '+str(src));require(src.stat().st_size<=MAX,'Input too large')
+              if src.name.endswith('.img'):
+                  print('Using explicit raw/sparse super; firmware identity not filename-verified',flush=True);return src,False
+              require(build in src.name or src.suffix.lower()=='.zip','Expected firmware build in AP filename')
+              ap=src
+              if src.suffix.lower()=='.zip':
+                  with zipfile.ZipFile(src) as z:
+                      matches=[i for i in z.infolist() if Path(i.filename).name.startswith('AP_'+build) and i.filename.endswith(('.tar.md5','.tar'))]
+                      require(len(matches)==1,'Expected exactly one AP for '+build);i=matches[0];require(0<i.file_size<=MAX,'AP size invalid');ap=out/'firmware_AP.tar.md5'
+                      with z.open(i) as f,ap.open('xb') as o:transfer(f,o,i.file_size)
+              print('Extracting super from',ap.name,flush=True)
+              with tarfile.open(ap,'r:*') as t:
+                  matches=[i for i in t if Path(i.name).name in ('super.img','super.img.lz4') and i.isfile()]
+                  require(len(matches)==1,'Expected one super.img(.lz4)');i=matches[0];require(0<i.size<=MAX,'Super size invalid')
+                  p=out/Path(i.name).name
+                  with t.extractfile(i) as f,p.open('xb') as o:transfer(f,o,i.size)
+              if ap!=src:ap.unlink()
+              if p.suffix=='.lz4':
+                  require(shutil.which('lz4'),'Install lz4 (apt-get install lz4)');raw=out/'super.img';subprocess.run(['lz4','-d',str(p),str(raw)],check=True);p.unlink();p=raw
+              return p,True
+
+          def geom(f,off):
+              f.seek(off);b=readn(f,4096);magic,size=struct.unpack_from('<II',b)
+              require(magic==0x616c4467 and 52<=size<=4096,'Invalid LP geometry');require(sha(b[:8]+bytes(32)+b[40:size])==b[8:40],'Geometry SHA mismatch')
+              m,s,l=struct.unpack_from('<III',b,40);require(128<=m<=64*1024**2 and 1<=s<=4 and l>=512,'Unsupported LP geometry');return m,s,l
+
+          def metadata(f,off,maxsize):
+              f.seek(off);b=readn(f,128);magic,major,minor,hs=struct.unpack_from('<IHHI',b)
+              require(magic==0x414c5030 and major==10 and 128<=hs<=maxsize,'Unsupported LP metadata');b+=readn(f,hs-128)
+              require(sha(b[:12]+bytes(32)+b[44:])==b[12:44],'LP header SHA mismatch');ts=struct.unpack_from('<I',b,44)[0];require(ts<=maxsize-hs,'LP tables size');t=readn(f,ts);require(sha(t)==b[48:80],'LP tables SHA mismatch')
+              tables=[]
+              for i,minimum in enumerate((52,24,48,64)):
+                  start,count,entry=struct.unpack_from('<III',b,80+12*i);require(entry>=minimum and start+count*entry<=len(t),'LP table bounds');tables.append([t[start+j*entry:start+(j+1)*entry] for j in range(count)])
+              ps,es,gs,ds=tables
+              devices=[dict(name=name(d[24:60]),first_sector=struct.unpack_from('<Q',d)[0],size=struct.unpack_from('<Q',d,16)[0]) for d in ds]
+              require(len(devices)==1,'Multi-device super unsupported');groups=[dict(name=name(g[:36]),max_size=struct.unpack_from('<Q',g,40)[0]) for g in gs];parts=[]
+              for p in ps:
+                  n=name(p[:36]);attr,first,count,g=struct.unpack_from('<4I',p,36);require(g<len(groups) and first+count<=len(es),'Invalid partition indices');ext=[]
+                  for e in es[first:first+count]:
+                      sectors,typ,target,source=struct.unpack_from('<QIQI',e);require(typ in (0,1) and sectors>0,'Unsupported LP extent')
+                      if typ==0:require(source==0 and target>=devices[0]['first_sector'] and (target+sectors)*SECTOR<=devices[0]['size'],'Extent outside device')
+                      ext.append(dict(sectors=sectors,type=typ,target=target,source=source))
+                  parts.append(dict(name=n,attributes=attr,group=groups[g]['name'],size=sum(e['sectors'] for e in ext)*SECTOR,extents=ext))
+              require(len({p['name'] for p in parts})==len(parts),'Duplicate partition name');return dict(version=f'{major}.{minor}',devices=devices,groups=groups,partitions=parts)
+
+          def inspect_lp(p):
+              with p.open('rb') as f:
+                  g=geom(f,4096);require(g==geom(f,8192),'Geometry copies differ');m,s,l=g;slots=[]
+                  for i in range(s):
+                      primary=metadata(f,12288+i*m,m);backup=metadata(f,12288+(s+i)*m,m);require(primary==backup,f'LP slot {i}: metadata copies differ');require(primary['devices'][0]['size']<=p.stat().st_size,'Truncated physical super');slots.append(primary)
+              return dict(metadata_max_size=m,slot_count=s,logical_block_size=l,slots=slots)
+
+          def fs_type(p):
+              with p.open('rb') as f:
+                  f.seek(1024);b=f.read(64)
+              if b[:4]==b'\xe2\xe1\xf5\xe0':return 'erofs'
+              if b[56:58]==b'\x53\xef':return 'ext4'
+              return 'unknown'
+
+          def extract_parts(p,lp,out,slot):
+              require(0<=slot<lp['slot_count'],'Slot outside range');parts=lp['slots'][slot]['partitions'];require(sum(x['size'] for x in parts)<=MAX,'Partition total limit');out.mkdir()
+              with p.open('rb') as f:
+                  for x in parts:
+                      if not x['size']:continue
+                      dst=out/(x['name']+'.img');print('  ',dst.name,x['size'],flush=True)
+                      with dst.open('xb') as o:
+                          for e in x['extents']:
+                              n=e['sectors']*SECTOR
+                              if e['type']==1:o.seek(n,1)
+                              else:f.seek(e['target']*SECTOR);transfer(f,o,n)
+                          o.truncate(x['size'])
+                      x['filesystem']=fs_type(dst);x['sha256']=digest(dst)
+
+          def intake(src,out,build,slot):
+              out.mkdir();p,identity=get_super(src,out,build)
+              with p.open('rb') as f:magic=f.read(4)
+              if magic==b'\x3a\xff\x26\xed':
+                  print('Converting sparse super...',flush=True);raw=out/'super.raw.img';sparse(p,raw)
+                  if p.parent==out:p.unlink()
+                  p=raw
+              print('Validating LP geometry and metadata...',flush=True);lp=inspect_lp(p);print('Extracting logical partitions...',flush=True);extract_parts(p,lp,out/'partitions',slot)
+              return dict(source=str(src),filename_build_match=identity,super_path=str(p),super_sha256=digest(p),lp=lp,selected_slot=slot)
+
+          def plan(target,donor):
+              def map_parts(r):return {re.sub(r'_[ab]$','',p['name']):p for p in r['lp']['slots'][r['selected_slot']]['partitions'] if p['size']}
+              a,b=map_parts(target),map_parts(donor);result=[]
+              for n in sorted(a.keys()|b.keys()):
+                  policy='target-preserve' if n in ('vendor','odm','vendor_dlkm','odm_dlkm','system_dlkm') else 'donor-candidate' if n in ('system','product','system_ext') else 'manual-review'
+                  result.append(dict(partition=n,target_bytes=a.get(n,{}).get('size'),donor_bytes=b.get(n,{}).get('size'),policy=policy,donor_fits_existing_extent=(b[n]['size']<=a[n]['size']) if n in a and n in b else None))
+              return result
+
+
+          # Candidate-only rules. Never remove an application from name matching alone.
+          DEBLOAT_PATTERNS = {
+              'optional_ai_review': r'(bixbyvoice|galaxyai|generativeai|genai|nowbrief|aiphoto|aigallery)',
+              'optional_demo_review': r'(retaildemo|demomode|retailmode)',
+              'root_review': r'(magisk|kernelsu|bakas[uU]|apatch|supersu)',
+          }
+          def inventory(trees):
+              apps=[];hals=[];props={};errors=[]
+              for part,root in trees.items():
+                  for d,dirs,files in os.walk(root,followlinks=False):
+                      dirs[:]=[x for x in dirs if not (Path(d)/x).is_symlink()]
+                      for f in files:
+                          p=Path(d)/f
+                          if p.is_symlink():continue
+                          rel=str(p.relative_to(root))
+                          if f.endswith('.apk'):
+                              tags=[tag for tag,rx in DEBLOAT_PATTERNS.items() if re.search(rx,rel,re.I)]
+                              apps.append({'partition':part,'path':rel,'bytes':p.stat().st_size,'review':tags})
+                          if f in ('build.prop','default.prop') and p.stat().st_size<2**20:
+                              props[part+'/'+rel]={k:v for line in p.read_text(errors='replace').splitlines() if '=' in line and not line.startswith('#') for k,v in [line.split('=',1)] if k.startswith(('ro.build.version','ro.product','ro.vendor.build.version','ro.board','ro.soc'))}
+                          if '/vintf/' in '/'+rel and f.endswith('.xml') and p.stat().st_size<2**20:
+                              try:
+                                  doc=ET.parse(p).getroot()
+                                  for h in doc.findall('hal'):
+                                      n=h.findtext('name')
+                                      if n:hals.append({'partition':part,'file':rel,'document':doc.tag,'level':doc.get('level'),'name':n,'format':h.get('format','hidl'),'optional':h.get('optional'),'versions':[v.text for v in h.findall('version')],'instances':[x.text for x in h.findall('fqname')]})
+                              except Exception as exc:errors.append({'file':part+'/'+rel,'error':str(exc)})
+              return {'apps':apps,'hal_inventory':hals,'build_properties':props,'parse_errors':errors}
+          def compare_hals(target,donor):
+              provided={(h['name'],h['format']) for h in target['hal_inventory'] if h['document']=='manifest' and h['partition'].removesuffix('_a').removesuffix('_b') in ('vendor','odm')}
+              expected={(h['name'],h['format']) for h in donor['hal_inventory'] if h['document']=='compatibility-matrix' and h['partition'].removesuffix('_a').removesuffix('_b') in ('system','product','system_ext') and h['optional']!='true'}
+              return {'donor_matrix_name_format_not_in_target_vendor_odm':sorted([list(x) for x in expected-provided]),'note':'Advisory union across matrices; not checkvintf. FCM selection, versions, instances, optional requirements and framework-provided HALs need separate validation.'}
+          def inspect_files(out,report):
+              require(shutil.which('fsck.erofs'),'fsck.erofs unavailable; install a current erofs-utils with --extract support')
+              require(shutil.which('debugfs'),'debugfs unavailable; install e2fsprogs')
+              for side in ('target','donor'):
+                  trees={};partdir=out/side/'partitions';treebase=out/side/'trees';treebase.mkdir()
+                  for p in partdir.glob('*.img'):
+                      n=re.sub(r'_[ab]$','',p.stem)
+                      if n not in ('system','system_ext','product','vendor','odm'):continue
+                      typ=fs_type(p);dest=treebase/p.stem;dest.mkdir();print('Inspecting',side,p.name,typ,flush=True)
+                      if typ=='erofs':subprocess.run(['fsck.erofs','--extract='+str(dest),str(p)],check=True)
+                      elif typ=='ext4':subprocess.run(['debugfs','-R','rdump / '+str(dest),str(p)],check=True)
+                      else:raise ValueError('Unknown filesystem: '+p.name)
+                      trees[p.stem]=dest
+                  report[side]['inventory']=inventory(trees)
+              report['hal_review']=compare_hals(report['target']['inventory'],report['donor']['inventory'])
+
+          def main():
+              parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--target',type=Path,required=True);parser.add_argument('--donor',type=Path,required=True);parser.add_argument('--out',type=Path,required=True);parser.add_argument('--slot',type=int,default=0);parser.add_argument('--inspect-files',action='store_true');args=parser.parse_args();out=args.out.resolve();require(not out.exists(),'Output already exists; choose a new folder');require(shutil.disk_usage(out.parent).free>=(75 if args.inspect_files else 40)*1024**3,'Need 40 GiB (75 GiB with file inventory) free space');out.mkdir();report={'profile':PROFILE,'status':'INCOMPLETE','flashable':False,'limitations':['Firmware identity checked by filename only; verify trusted download hashes separately.','Sparse CRC fields not checked.','No VINTF/SELinux certification or device-specific patches yet.','No boot, AVB, thermal, app removal, root changes or super repacking performed.']}
+              try:
+                  print('1/3 M14 stock intake',flush=True);report['target']=intake(args.target,out/'target',PROFILE['target_build'],args.slot)
+                  print('2/3 A17 donor intake',flush=True);report['donor']=intake(args.donor,out/'donor',PROFILE['donor_build'],args.slot)
+                  print('3/3 Partition plan',flush=True);report['partition_plan']=plan(report['target'],report['donor']);
+                  if args.inspect_files:print('Optional file and HAL inventory',flush=True);inspect_files(out,report)
+                  report['status']='INTAKE_COMPLETE_NOT_FLASHABLE'
+              except Exception as e:
+                  report['error']=str(e);raise
+              finally:(out/'LUNA_REPORT.json').write_text(json.dumps(report,indent=2),encoding='utf-8');print('Report:',out/'LUNA_REPORT.json',flush=True)
+          if __name__=='__main__':main()
+          LUNA_FILE_LUNA_ENGINE_PY
+          cat > "$LUNA_CODE/luna85_ssrm.py" <<'LUNA_FILE_LUNA85_SSRM_PY'
+          """LUNA 8.5 SSRM candidate module. No flashing, no thermal disable, no APK signing bypass.
+          Design references: ReCoreUI (MIT), UN1CA dvfs module (GPL-3.0-or-later),
+          H33CKER SSRM Patcher README. Independent implementation; no upstream patch copied.
+          """
+          import hashlib,json,os,re,shutil,subprocess,sys,tarfile,zipfile,tempfile,xml.etree.ElementTree as ET
+          from pathlib import Path
+          import luna_engine as e
+          TARGET={'model':'SM-M146B','build':'M146BXXSFDZI1','csc':'M146BOJMFDZI1','md5':'db63b89c62c6506e911a54f8ea59a1f2','super':'285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b','system':'09aef060768c986bd2ac0d05cd16b05205fa9e1eed7b09274cfdf93f4c673062','sdk':'35'}
+          DONOR={'model':'SM-S721B','build':'S721BXXSEDZI1','csc':'S721BOXMEDZI1','md5':'5804f6e669fff4bfe1352f90b612983b','sdk':'36'}
+          UPSTREAM='26f16143e83cd30a490ad06bd952d469327dabed'
+          TAG='SEC_FLOATING_FEATURE_SYSTEM_CONFIG_SIOP_POLICY_FILENAME'
+          NAME=re.compile(r'(?:siop|ssrm|dvfs_policy)_[A-Za-z0-9_]+')
+          CONST=re.compile(r'(?m)^(\s*const-string(?:/jumbo)?\s+[vp]\d+\s*,\s*")([^"\n]+)("[^\n]*)$')
+          def need(ok,msg):
+              if not ok: raise RuntimeError(msg)
+          def run(*args):
+              print('>', ' '.join(map(str,args)),flush=True);subprocess.run(list(map(str,args)),check=True)
+          def digest(p,algo='sha256'):
+              with p.open('rb') as f:return hashlib.file_digest(f,algo).hexdigest()
+          def unique(items,label):
+              items=list(items);need(len(items)==1,f'{label}: expected one, found {len(items)}: {items[:12]}');return items[0]
+          def find(root,name):return unique((p for p in root.rglob(name) if p.is_file() and not p.is_symlink()),name)
+          def fw_extract(spec,root,report):
+              root.mkdir(); cache=root/'fw';cache.mkdir();work=root/'work';work.mkdir()
+              need(shutil.disk_usage(root).free>=48*2**30 if spec is DONOR else shutil.disk_usage(root).free>=30*2**30,'Insufficient free disk before firmware download')
+              b=spec['build']; version='/'.join([b,spec['csc'],b,b]);run('asgard','download',spec['model'],'TUR','--firmware',version,'--decrypt','--resume','--threads','3','-o',cache)
+              hits=[]
+              for f in cache.rglob('*.zip'):
+                  try:
+                      with zipfile.ZipFile(f) as z:
+                          if any(Path(n).name.startswith('AP_'+b+'_') for n in z.namelist()):hits.append(f)
+                  except zipfile.BadZipFile:pass
+              fw=unique(hits,'exact firmware ZIP');need(digest(fw,'md5')==spec['md5'],'Firmware MD5 mismatch; no substitution permitted')
+              report['firmware_md5']=spec['md5'];report['firmware_sha256']=digest(fw)
+              raw=work/'super.img'
+              # Stream AP tar directly out of firmware ZIP; no second 20 GB AP copy.
+              with zipfile.ZipFile(fw) as z:
+                  member=unique((i for i in z.infolist() if Path(i.filename).name.startswith('AP_'+b+'_') and i.filename.endswith(('.tar.md5','.tar'))),'AP member')
+                  count=0
+                  with z.open(member) as ap,tarfile.open(fileobj=ap,mode='r|*') as t:
+                      for m in t:
+                          if not m.isfile() or Path(m.name).name not in ('super.img','super.img.lz4'):continue
+                          count+=1;need(count==1,'Multiple super images');need(0<m.size<=e.MAX,'Invalid super member size')
+                          with t.extractfile(m) as f,raw.open('xb') as out:
+                              if m.name.endswith('.lz4'):
+                                  with subprocess.Popen(['lz4','-d','-c'],stdin=subprocess.PIPE,stdout=out) as p:
+                                      try:e.transfer(f,p.stdin,m.size)
+                                      finally:p.stdin.close()
+                                      need(p.wait()==0,'LZ4 extraction failed')
+                              else:e.transfer(f,out,m.size)
+                      need(count==1,'Super not found')
+              fw.unlink()
+              with raw.open('rb') as f:sparse=f.read(4)==b'\x3a\xff\x26\xed'
+              if sparse:
+                  dst=work/'super.raw.img';e.sparse(raw,dst);raw.unlink();raw=dst
+              report['super_sha256']=digest(raw)
+              if 'super' in spec:need(report['super_sha256']==spec['super'],'M14 super hash mismatch')
+              lp=e.inspect_lp(raw);parts=lp['slots'][0]['partitions'];report['partition_sizes']={p['name']:p['size'] for p in parts if p['size']}
+              images=[]
+              for part in ('system','system_ext'):
+                  matches=[p for p in parts if p['size'] and re.sub(r'_[ab]$','',p['name'])==part]
+                  if not matches and part=='system_ext':continue
+                  item=unique(matches,part);img=work/(part+'.img')
+                  with raw.open('rb') as f,img.open('xb') as out:
+                      for x in item['extents']:
+                          n=x['sectors']*e.SECTOR
+                          if x['type']==1:out.seek(n,1)
+                          else:f.seek(x['target']*e.SECTOR);e.transfer(f,out,n)
+                      out.truncate(item['size'])
+                  report[part+'_sha256']=digest(img)
+                  if part in spec:need(report[part+'_sha256']==spec[part],'Stock partition mismatch')
+                  images.append((part,img))
+              raw.unlink();trees=work/'trees';trees.mkdir()
+              for part,img in images:
+                  dst=trees/part;dst.mkdir();typ=e.fs_type(img)
+                  if typ=='erofs':run('fsck.erofs','--extract='+str(dst),img)
+                  elif typ=='ext4':run('debugfs','-R','rdump / '+str(dst),img)
+                  else:raise RuntimeError('Unsupported filesystem: '+typ)
+                  img.unlink()
+              # Read system build identity (not just the archive filename).
+              props={}
+              for p in (trees/'system'/'system'/'build.prop',trees/'system'/'build.prop'):
+                  if p.is_file():
+                      for line in p.read_text(errors='replace').splitlines():
+                          if '=' in line and not line.startswith('#'):
+                              k,v=line.split('=',1);props[k]=v
+              need(props.get('ro.build.version.sdk')==spec['sdk'],'Unexpected system SDK')
+              ids=[v for k,v in props.items() if 'incremental' in k or 'fingerprint' in k or 'display.id' in k]
+              need(any(spec['build'] in v for v in ids),'Exact build not found in system properties')
+              small=root/'inputs';small.mkdir()
+              for name in ('ssrm.jar','SamsungDeviceHealthManagerService.apk','framework-res.apk','floating_feature.xml'):
+                  if name=='floating_feature.xml':
+                      p=trees/'system'/'system'/'etc'/name
+                      if not p.is_file():p=trees/'system'/'etc'/name
+                      need(p.is_file(),'Missing system floating feature')
+                  else:p=find(trees,name)
+                  shutil.copyfile(p,small/name);report[name]={'sha256':digest(p),'bytes':p.stat().st_size}
+              shutil.rmtree(work);shutil.rmtree(cache);return small
+
+          def consts(text):return {m[2] for m in CONST.finditer(text)}
+          def feature(decoded):
+              return unique((p for p in decoded.rglob('Feature.smali') if p.as_posix().endswith('/com/android/server/ssrm/Feature.smali')),'SSRM Feature.smali')
+          def policy_name(root):
+              vals=[x.text.strip() for x in ET.parse(root/'floating_feature.xml').iter(TAG) if x.text and x.text.strip()]
+              v=unique(set(vals),'floating SIOP');need(NAME.fullmatch(v),'Invalid SIOP name');return v
+
+          def policy_files(decoded,name):
+              return [p for folder in ('assets','res/raw') if (decoded/folder).is_dir() for p in (decoded/folder).rglob('*') if p.is_file() and p.stem==name]
+          def dvfs_name(decoded,jar):
+              # Only a non-default literal actually backed by a policy in the same firmware.
+              vals={v for v in consts(feature(jar).read_text()) if v.startswith('dvfs_policy_') and v!='dvfs_policy_default' and NAME.fullmatch(v) and policy_files(decoded,v)}
+              return unique(vals,'non-default DVFS policy referenced by SSRM and present in SDHMS')
+          def patch_text(text,mapping):
+              counts={k:0 for k in mapping}
+              def sub(m):
+                  v=m[2]
+                  if v not in mapping or mapping[v]==v:return m[0]
+                  counts[v]+=1;return m[1]+mapping[v]+m[3]
+              return CONST.sub(sub,text),counts
+
+          def xml_root(p):
+              need(p.stat().st_size<=20*1024**2,'Oversized thermal policy');data=p.read_bytes();need(b'<!DOCTYPE' not in data.upper(),'Unexpected DTD');return ET.fromstring(data).tag
+
+          def plan_patch(stock,donor,report):
+              # decoded trees are disposable, original APKs never mutated.
+              sj,sa,si=stock;dj,da,di=donor
+              old_s,new_s=policy_name(di),policy_name(si);old_d,new_d=dvfs_name(da,dj),dvfs_name(sa,sj)
+              need(new_s=='siop_m14x_s5e8535','Unexpected M14 SIOP name')
+              mapping={old_s:new_s,old_d:new_d};report['mapping']=mapping
+              replacements=[]
+              for old,new in mapping.items():
+                  source=unique(policy_files(sa,new),'stock policy '+new)
+                  dest=unique(policy_files(da,old),'donor policy '+old)
+                  need(xml_root(source)==xml_root(dest),'Policy XML root/schema family differs: '+old)
+                  rel=dest.relative_to(da);need(rel.parts[0] in ('assets','res'),'Policy path invalid')
+                  # Keep the old resource as a stock-backed alias for numeric resource references,
+                  # add the new name for literal lookups. Both carry identical stock XML.
+                  newdest=dest.with_name(new+dest.suffix)
+                  if newdest!=dest and newdest.exists():need(digest(newdest)==digest(source),'Existing target-named resource differs')
+                  replacements.append((source,dest,newdest,rel.as_posix()))
+              f=feature(dj); txt=f.read_text();patched,counts=patch_text(txt,mapping)
+              for old,new in mapping.items():
+                  if old!=new:need(counts[old]>0,'Missing exact SSRM literal: '+old)
+              apk_changes=[];apk_counts={k:0 for k in mapping}
+              for p in da.glob('smali*/**/*.smali'):
+                  text=p.read_text();out,c=patch_text(text,mapping)
+                  if out!=text:apk_changes.append((p,out))
+                  for k,v in c.items():apk_counts[k]+=v
+              for old,new in mapping.items():
+                  if old!=new:need(apk_counts[old]>0,'Missing SDHMS exact policy literal: '+old)
+              report['jar_replacements']=counts;report['sdhms_replacements']=apk_counts;report['policies']=[{'path':rel,'stock_sha256':digest(src),'old_sha256':digest(dst),'alias':new.relative_to(da).as_posix()} for src,dst,new,rel in replacements]
+              f.write_text(patched)
+              for p,out in apk_changes:p.write_text(out)
+              for src,dst,new,rel in replacements:
+                  shutil.copyfile(src,dst)
+                  if new!=dst:shutil.copyfile(src,new)
+              # Floating feature is a separate system-file candidate; modify exactly one tag.
+              ff=di/'floating_feature.xml';raw=ff.read_text();pat=re.compile(r'(<'+TAG+r'>)\s*'+re.escape(old_s)+r'\s*(</'+TAG+r'>)');out,n=pat.subn(lambda m:m[1]+new_s+m[2],raw);need(n==1,'Floating feature not uniquely replaceable');ET.fromstring(out);(dj.parent/'floating_feature.candidate.xml').write_text(out)
+              report['floating_feature_replacements']=n
+
+          def decode(inputs,root,apktool):
+              root.mkdir();frame=root/'framework';frame.mkdir();jar=root/'jar';app=root/'app'
+              run('java','-jar',apktool,'if','-p',frame,inputs/'framework-res.apk')
+              run('java','-jar',apktool,'d','-f','-r','-p',frame,'-o',jar,inputs/'ssrm.jar')
+              run('java','-jar',apktool,'d','-f','-p',frame,'-o',app,inputs/'SamsungDeviceHealthManagerService.apk')
+              return jar,app,inputs
+
+          def validate_archive(p):
+              with zipfile.ZipFile(p) as z:
+                  need(z.testzip() is None,'Broken output archive');dex=[n for n in z.namelist() if re.fullmatch(r'classes(?:\d+)?\.dex',n)];need(bool(dex),'No DEX in rebuilt archive')
+              return {'sha256':digest(p),'bytes':p.stat().st_size,'dex':dex}
+
+          def smoke():
+              with tempfile.TemporaryDirectory() as d:
+                  root=Path(d);trees=[]
+                  for label,s,dv in [('stock','siop_m14x_s5e8535','dvfs_policy_m14x'),('donor','siop_s24fe','dvfs_policy_s24fe')]:
+                      p=root/label;p.mkdir();j=p/'jar';a=p/'app';i=p/'input';i.mkdir();f=j/'smali/com/android/server/ssrm/Feature.smali';f.parent.mkdir(parents=True);text=f'    const-string v0, "{s}"\n    const-string v1, "{dv}"\n    const-string v2, "dvfs_policy_default"\n';f.write_text(text);(a/'smali').mkdir(parents=True);(a/'smali/test.smali').write_text(text);(a/'assets').mkdir();(a/'res/raw').mkdir(parents=True);(a/'assets'/f'{s}.xml').write_text('<thermal><limit value="1"/></thermal>');(a/'res/raw'/f'{dv}.xml').write_text('<dvfs><limit value="2"/></dvfs>');(i/'floating_feature.xml').write_text(f'<root><{TAG}>{s}</{TAG}></root>');trees.append((j,a,i))
+                  r={};plan_patch(*trees,r);assert r['jar_replacements']=={'siop_s24fe':1,'dvfs_policy_s24fe':1};assert 'dvfs_policy_default' in feature(trees[1][0]).read_text();assert (trees[1][1]/'assets/siop_m14x_s5e8535.xml').is_file();assert policy_name(trees[0][2])=='siop_m14x_s5e8535'
+              print('Synthetic SSRM/SDHMS policy patch PASS',flush=True)
+
+          def main():
+              smoke();root=Path(os.environ['RUNNER_TEMP'])/'luna85';root.mkdir();out=Path.cwd()/'LUNA85_RESULT';out.mkdir(exist_ok=True)
+              report={'status':'BLOCKED_NOT_FLASHABLE','flashable':False,'upstream_commit':UPSTREAM,'target':{},'donor':{},'ssrm':{},'signing':'not performed; APK and JAR candidates must not be installed','errors':[]}
+              def save():(out/'report.json').write_text(json.dumps(report,indent=2)+'\n')
+              try:
+                  save();apktool=Path(os.environ['RUNNER_TEMP'])/'apktool.jar';need(apktool.is_file(),'Apktool missing')
+                  stock=fw_extract(TARGET,root/'stock',report['target']);save();donor=fw_extract(DONOR,root/'donor',report['donor']);save()
+                  st=decode(stock,root/'stock-decoded',apktool);dt=decode(donor,root/'donor-decoded',apktool)
+                  report['ssrm']['stock_asset_inventory']=[str(p.relative_to(st[1])) for folder in ('assets','res/raw') for p in (st[1]/folder).rglob('*') if p.is_file() and re.search('siop|ssrm|dvfs',p.name,re.I)]
+                  report['ssrm']['donor_asset_inventory']=[str(p.relative_to(dt[1])) for folder in ('assets','res/raw') for p in (dt[1]/folder).rglob('*') if p.is_file() and re.search('siop|ssrm|dvfs',p.name,re.I)]
+                  report['ssrm']['stock_policy_literals']=sorted(v for v in consts(feature(st[0]).read_text()) if NAME.fullmatch(v))
+                  report['ssrm']['donor_policy_literals']=sorted(v for v in consts(feature(dt[0]).read_text()) if NAME.fullmatch(v));save()
+                  plan_patch(st,dt,report['ssrm']);save()
+                  for label,folder in [('ssrm.jar',dt[0]),('SDHMS.apk',dt[1])]:
+                      p=root/label;run('java','-jar',apktool,'b','-f','-p',folder.parent/'framework','-o',p,folder);report['ssrm'][label]=validate_archive(p);save()
+                  report['status']='SSRM_CANDIDATES_BUILT_NOT_FLASHABLE'
+              except Exception as ex:report['errors'].append(str(ex));raise
+              finally:save();print(json.dumps(report,indent=2),flush=True)
+          if __name__=='__main__':
+              if '--smoke' in sys.argv:smoke()
+              else:main()
+          LUNA_FILE_LUNA85_SSRM_PY
+          cat > "$LUNA_CODE/prepare.py" <<'LUNA_FILE_PREPARE_PY'
+          import os,sys,json,re,shutil,hashlib
+          from pathlib import Path
+          repo=Path(sys.argv[1]);out=Path(os.environ['LUNA_RESULT']);code=Path(os.environ['LUNA_CODE'])
+          def replace(path,old,new):
+           p=repo/path;s=p.read_text();assert s.count(old)==1,(path,old);p.write_text(s.replace(old,new,1))
+          def remove(path):
+           p=repo/path
+           if p.is_dir(): shutil.rmtree(p)
+           elif p.exists():p.unlink()
+          # Pin both firmware builds and use only two physical firmware downloads.
+          p=repo/'objectives/m14x/m14x.sh';s=p.read_text();vals={'MODEL':'SM-S721B','CSC':'TUR','PORT_FIRMWARE':'S721BXXSEDZI1/S721BOXMEDZI1/S721BXXSEDZI1/S721BXXSEDZI1','STOCK_CSC':'TUR','EXTRA_MODEL':'SM-S721B','EXTRA_CSC':'TUR','EXTRA_FIRMWARE':'S721BXXSEDZI1/S721BOXMEDZI1/S721BXXSEDZI1/S721BXXSEDZI1','RECORE_CODENAME':'luna_m14','DEVICE_DEFAULT_REFRESH_RATE':'90','DEVICE_DISPLAY_REFRESH_RATE_VALUES_HZ':'60,90','DEVICE_DISPLAY_HFR_MODE':'2','DEVICE_AUTO_BRIGHTNESS_LEVEL':'2'}
+          for k,v in vals.items():
+           s,n=re.subn(r'^'+k+r'="[^"\n]*"',lambda m:k+'="'+v+'"',s,flags=re.M);assert n==1,k
+          p.write_text(s+'\nSTOCK_FIRMWARE="M146BXXSFDZI1/M146BOJMFDZI1/M146BXXSFDZI1/M146BXXSFDZI1"\n');shutil.copyfile(p,out/'m14x.profile.sh')
+          # Allowlist hardware modules; exclude all signature/Knox/encryption/root/spoofing and S26 feature modules.
+          keep={'_device_patches'}
+          for p in (repo/'recore').iterdir():
+           if p.name not in keep: remove(p.relative_to(repo))
+          keepdev={'_ff','_target_patches.sh','brightness','camera','fingerprint','refresh-rate','rro','resolution','esim'}
+          for p in (repo/'recore/_device_patches').iterdir():
+           if p.name not in keepdev:remove(p.relative_to(repo))
+          # Only use the target overlay and target device configuration, not old policy or kernel binaries.
+          for p in (repo/'objectives/m14x').iterdir():
+           if p.name not in {'m14x.sh','overlay','patches'}:remove(p.relative_to(repo))
+          for p in (repo/'objectives/m14x/patches').iterdir():
+           if p.name not in {'ril.sh','aod.sh'}:remove(p.relative_to(repo))
+          for p in (repo/'platform').iterdir():remove(p.relative_to(repo))
+          # Stock-derived vendor image is retained verbatim; upstream refresh-rate vendor edits are not used.
+          remove('recore/_device_patches/refresh-rate/Add-Adaptive-Refresh-Rate-Feature.sh')
+          # Original upstream downloader deletes AP/CSC and re-downloads the same extra; replace with our streaming intake.
+          replace('build.sh','    EXTRACT_ROM || ERROR_EXIT "Firmware extraction failed."','    EXTRACT_ROM || ERROR_EXIT "Firmware extraction failed."') if False else None
+          replace('scripts/main/make_workspace.sh','    EXTRACT_ROM || ERROR_EXIT "Firmware extraction failed."','    LUNA_EXTRACT_ROM || ERROR_EXIT "LUNA verified firmware extraction failed."')
+          # Do not use donor CSC partitions (and do not create installer).
+          replace('scripts/main/make_workspace.sh','    LINK_PARTITIONS "$SOURCE_FW" "$WORKSPACE" "$CONFIG_DIR" \\\n        "${CSC_PARTITIONS[@]}"','    # LUNA: no donor CSC partitions')
+          # Mount must succeed, and preserve capabilities instead of upstream blanket zeroing.
+          replace('scripts/unpack_fw.sh','    cp -a -T "$MNT" "$DEST_DIR"','    mountpoint -q "$MNT" || ERROR_EXIT "Partition mount failed: $PART_NAME"\n    cp -a -T "$MNT" "$DEST_DIR" || ERROR_EXIT "Copy failed: $PART_NAME"')
+          replace('scripts/unpack_fw.sh','    find "$MNT" | xargs stat -c "%n %u %g %a capabilities=0x0" > "$FS_CONFIG"','    python3 "$LUNA_CODE/capabilities.py" "$MNT" > "$FS_CONFIG" || ERROR_EXIT "Cannot read original file capabilities"')
+          # Upstream script enumerates layers by source. Hook only after all framework patches and before packaging.
+          replace('build.sh','    REPACK_ROM "$FILESYSTEM" || ERROR_EXIT "Repack failed"','    LUNA_FINALIZE || ERROR_EXIT "LUNA candidate gate failed"')
+          # Disable upstream source patch that could falsely advertise 120 Hz via vendor properties.
+          replace('build.sh','_BUILD_ROM\n','_BUILD_ROM\n') if False else None
+          # The shell helper is sourced with other scripts at startup, then invoked after APK/JAR patching.
+          shutil.copyfile(code/'luna_hooks.sh',repo/'scripts/luna_hooks.sh')
+          # Require original bytes for boot/vendor/dlkm, retain no prebuilt kernel or test-key updater.
+          (out/'source-policy.json').write_text(json.dumps({'source':'https://github.com/KrrishJaat/ReCoreUI/tree/26f16143e83cd30a490ad06bd952d469327dabed','license':'MIT (upstream LICENSE retained)','target':'SM-M146B TUR M146BXXSFDZI1','donor':'SM-S721B TUR S721BXXSEDZI1','mode':'NOT_FLASHABLE engineering candidate','removed':['rooted kernel / KernelSU','AVB removal','encryption removal','signature bypass','Knox bypass','spoofing','S26 extras','blanket debloat','prebuilt device SELinux replacement'],'preserved':['stock raw vendor, odm, vendor_dlkm, system_dlkm','no boot or modem writing'],'required':['original signing strategy','AVB chain','VINTF and SELinux','physical tests','QMG or verified ZIP player','recovery / OTA']},indent=2)+'\n')
+          shutil.copyfile(repo/'LICENSE',out/'ReCoreUI-LICENSE.txt')
+          LUNA_FILE_PREPARE_PY
+          cat > "$LUNA_CODE/intake.py" <<'LUNA_FILE_INTAKE_PY'
+          import os,sys,json,shutil,subprocess,tarfile,zipfile,re,hashlib,struct
+          from pathlib import Path
+          import luna_engine as e
+          from luna85_ssrm import TARGET,DONOR,need,unique,digest,run
+          # Original hashes from verified M14 R2/R3 inputs.
+          HASHES={'system':'09aef060768c986bd2ac0d05cd16b05205fa9e1eed7b09274cfdf93f4c673062','product':'48a4b1f9946ae5db6d58575218625610dac68a689674cf2eb04f27788ed82355','vendor':'84c452357d52ffc5e8975a970fb505fa3eb4ef34e00fbdc6e9ec53dade865083','odm':'8369e600534fcb7bcfe59a2ffbc5136cf818c3c76f3b38e127af417befa8756d','system_dlkm':'2f87c5210df1ccfd21e009c28d4d9b72d4b04843810b4c638aaa7670d920f9fa','vendor_dlkm':'c53d4035671c89f8d80cdbb5848f163f785a29b580dd863fe130abe47bb7d6a2'}
+          PRESERVE={'vendor','odm','vendor_dlkm','system_dlkm','odm_dlkm'}
+          side=sys.argv[1];spec=TARGET if side=='stock' else DONOR;root=Path(sys.argv[2]);out=Path(os.environ['LUNA_RESULT']);root.mkdir(parents=True,exist_ok=True);cache=root/'download';cache.mkdir();raw=root/'super.img';b=spec['build'];record={'model':spec['model'],'build':b,'partitions':{},'status':'STARTED'}
+          def save():(out/(side+'-intake.json')).write_text(json.dumps(record,indent=2)+'\n')
+          try:
+           save();need(shutil.disk_usage(root).free>= (38 if side=='donor' else 27)*2**30,'Not enough free disk for streamed intake')
+           run('asgard','download',spec['model'],'TUR','--firmware','/'.join([b,spec['csc'],b,b]),'--decrypt','--resume','--threads','3','-o',cache)
+           hits=[]
+           for p in cache.rglob('*.zip'):
+            try:
+             with zipfile.ZipFile(p) as z:
+              if any(Path(n).name.startswith('AP_'+b+'_') for n in z.namelist()):hits.append(p)
+            except zipfile.BadZipFile:pass
+           fw=unique(hits,'exact firmware archive');need(digest(fw,'md5')==spec['md5'],'Firmware MD5 mismatch');record['firmware_sha256']=digest(fw);record['firmware_md5']=spec['md5'];save()
+           with zipfile.ZipFile(fw) as z:
+            member=unique((i for i in z.infolist() if Path(i.filename).name.startswith('AP_'+b+'_') and i.filename.endswith(('.tar.md5','.tar'))),'AP member')
+            count=0
+            with z.open(member) as ap,tarfile.open(fileobj=ap,mode='r|*') as t:
+             for m in t:
+              if not m.isfile() or Path(m.name).name not in ('super.img','super.img.lz4'):continue
+              count+=1;need(count==1 and 0<m.size<=e.MAX,'Invalid super member')
+              with t.extractfile(m) as f,raw.open('xb') as o:
+               if m.name.endswith('.lz4'):
+                with subprocess.Popen(['lz4','-d','-c'],stdin=subprocess.PIPE,stdout=o) as p:
+                 try:e.transfer(f,p.stdin,m.size)
+                 finally:p.stdin.close()
+                 need(p.wait()==0,'LZ4 failed')
+               else:e.transfer(f,o,m.size)
+             need(count==1,'Super missing')
+           fw.unlink();shutil.rmtree(cache)
+           with raw.open('rb') as f:sparse=f.read(4)==b'\x3a\xff\x26\xed'
+           if sparse:
+            dst=root/'super.raw.img';e.sparse(raw,dst);raw.unlink();raw=dst
+           record['super_sha256']=digest(raw)
+           if side=='stock':need(record['super_sha256']==spec['super'],'Stock super mismatch')
+           lp=e.inspect_lp(raw);slot=lp['slots'][0];groups=[g for g in slot['groups'] if g['max_size']];g=unique(groups,'nonempty LP group') if side=='stock' else max(groups,key=lambda x:x['max_size']);record['lp']={'size':slot['devices'][0]['size'],'group':g['name'],'group_size':g['max_size'],'metadata_slots':lp['slot_count'],'metadata_size':lp['metadata_max_size']}
+           if side=='stock':need(g['max_size']==8283750400,'Unexpected target group capacity')
+           parts=[p for p in slot['partitions'] if p['size']];names=set()
+           with raw.open('rb') as f:
+            for x in parts:
+             name=re.sub(r'_[ab]$','',x['name']);need(name not in names,'Duplicate active partition');names.add(name)
+             if name not in {'system','product','system_ext'}|PRESERVE:continue
+             dst=root/(name+'.img')
+             with dst.open('xb') as o:
+              for ext in x['extents']:
+               n=ext['sectors']*e.SECTOR
+               if ext['type']==1:o.seek(n,1)
+               else:f.seek(ext['target']*e.SECTOR);e.transfer(f,o,n)
+              o.truncate(x['size'])
+             h=digest(dst);record['partitions'][name]={'size':x['size'],'sha256':h,'filesystem':e.fs_type(dst),'original_name':x['name']}
+             if e.fs_type(dst)=='erofs':
+              with dst.open('rb') as q:q.seek(1024);sb=q.read(128)
+              record['partitions'][name]['features']={'block_bits':sb[12],'incompat':struct.unpack_from('<I',sb,80)[0]}
+             if side=='stock':need(name in HASHES and h==HASHES[name],'Stock partition hash mismatch: '+name)
+             save()
+           need({'system','product','vendor','odm'}<=names,'Required partitions missing');raw.unlink()
+           a=record['lp'];(root/'unpack.conf').write_text('METADATA="LUNA-verified"\nSUPER_SIZE="%s"\nMETADATA_SIZE="%s"\nMETADATA_SLOTS="%s"\nGROUP_NAME="%s"\nGROUP_SIZE="%s"\nPARTITIONS=""\n'%(a['size'],a['metadata_size'],a['metadata_slots'],a['group'],a['group_size']))
+           record['status']='INTAKE_VERIFIED';save()
+          except Exception as ex:
+           record['error']=str(ex);save();raise
+          LUNA_FILE_INTAKE_PY
+          cat > "$LUNA_CODE/capabilities.py" <<'LUNA_FILE_CAPABILITIES_PY'
+          # Preserve original Linux VFS file capability masks for Android fs_config.
+          import os,sys,stat,errno,struct
+          from pathlib import Path
+          root=Path(sys.argv[1]);paths=[root]
+          for d,ds,fs in os.walk(root,followlinks=False):paths.extend(Path(d)/n for n in ds+fs)
+          for p in paths:
+           s=p.lstat();mask=0
+           if not p.is_symlink():
+            try:b=os.getxattr(p,'security.capability',follow_symlinks=False)
+            except OSError as ex:
+             if ex.errno!=errno.ENODATA:raise
+            else:
+             if len(b) not in (12,20,24):raise ValueError('Unknown capability format '+str(p))
+             low=struct.unpack_from('<I',b,4)[0];high=struct.unpack_from('<I',b,12)[0] if len(b)>=20 else 0;mask=low|(high<<32)
+           print(f'{p} {s.st_uid} {s.st_gid} {stat.S_IMODE(s.st_mode):o} capabilities=0x{mask:x}')
+          LUNA_FILE_CAPABILITIES_PY
+          cat > "$LUNA_CODE/animations.py" <<'LUNA_FILE_ANIMATIONS_PY'
+          import math,sys,zipfile,io,json
+          from pathlib import Path
+          from PIL import Image,ImageDraw,ImageFont
+          out=Path(sys.argv[1]);out.mkdir(parents=True,exist_ok=True)
+          W,H=540,1204
+          font=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',54);small=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',15)
+          def frame(i,n,shutdown=False):
+           t=i/max(n-1,1);opacity=(1-t) if shutdown else min(1,t*3);im=Image.new('RGB',(W,H),(4,8,17));d=ImageDraw.Draw(im);cx,cy=W//2,H//2-65
+           for r in (82,93,104):
+            shade=int((28 if r==104 else 52)*opacity);d.ellipse((cx-r,cy-r,cx+r,cy+r),outline=(shade,shade+8,shade+25),width=2)
+           a=int(360*t);d.arc((cx-104,cy-104,cx+104,cy+104),a-90,a+35,fill=(int(116*opacity),int(176*opacity),int(244*opacity)),width=4)
+           d.ellipse((cx-51,cy-51,cx+51,cy+51),fill=tuple(int(x*opacity) for x in (225,237,255)));d.ellipse((cx-19,cy-65,cx+65,cy+19),fill=(4,8,17))
+           d.text((cx,cy+150),'LUNA OS',font=font,anchor='mm',fill=tuple(int(x*opacity) for x in (232,240,255)));d.text((cx,cy+201),'POWERING THE NIGHT' if not shutdown else 'SEE YOU SOON',font=small,anchor='mm',fill=tuple(int(x*opacity) for x in (138,163,200)))
+           f=io.BytesIO();im.save(f,format='PNG',optimize=True);return f.getvalue()
+          for name,n,shutdown in [('bootanimation.zip',48,False),('shutdownanimation.zip',30,True)]:
+           p=out/name
+           with zipfile.ZipFile(p,'w',compression=zipfile.ZIP_STORED) as z:
+            z.writestr('desc.txt','540 1204 24\n'+('c 1 0 part0\n' if shutdown else 'p 1 0 part0\np 0 0 part1\n'))
+            for i in range(n):z.writestr(f'part0/{i:04d}.png',frame(i,n,shutdown))
+            if not shutdown:
+             for i in range(24):z.writestr(f'part1/{i:04d}.png',frame(i+24,48))
+           with zipfile.ZipFile(p) as z:
+            assert z.testzip() is None
+            for f in z.namelist():
+             if f.endswith('.png'):
+              with Image.open(io.BytesIO(z.read(f))) as im:assert im.size==(W,H);im.verify()
+          print('LUNA boot/shutdown ZIP assets verified; Samsung QMG compatibility not implied.')
+          LUNA_FILE_ANIMATIONS_PY
+          cat > "$LUNA_CODE/finalize.py" <<'LUNA_FILE_FINALIZE_PY'
+          import os,sys,json,re,shutil,subprocess,zipfile,xml.etree.ElementTree as ET
+          from pathlib import Path
+          import luna85_ssrm as s
+          from luna85_ssrm import need,find,digest,run
+          work=Path(sys.argv[1]);stock=Path(sys.argv[2]);source=Path(sys.argv[3]);out=Path(os.environ['LUNA_RESULT']);tmp=Path(os.environ['RUNNER_TEMP'])/'luna-final';tmp.mkdir();report={'status':'PATCHING_NOT_FLASHABLE','flashable':False,'ssrm':{},'display':{},'animation':{},'nfc':{},'bluetooth':{},'ota':{'enabled':False,'reason':'release signing and recovery install qualification pending'},'blockers':[]}
+          def save():(out/'integration.json').write_text(json.dumps(report,indent=2)+'\n')
+          def system(root):
+           p=root/'system/system';return p if p.is_dir() else root/'system'
+          def inputs(root,dest):
+           dest.mkdir();sy=system(root)
+           for name in ('ssrm.jar','SamsungDeviceHealthManagerService.apk','framework-res.apk','floating_feature.xml'):
+            p=sy/'etc'/name if name=='floating_feature.xml' else find(sy,name);shutil.copyfile(p,dest/name)
+           return dest
+          try:
+           save();st=inputs(stock,tmp/'stock-input');dt=inputs(source,tmp/'donor-input');apktool=Path(os.environ['RUNNER_TEMP'])/'apktool.jar';a=s.decode(st,tmp/'stock-decoded',apktool);b=s.decode(dt,tmp/'donor-decoded',apktool);s.plan_patch(a,b,report['ssrm']);save()
+           # Use decoded donor-original policy references; then merge the single target SIOP value into the already patched floating feature.
+           for name,folder,destname in [('ssrm.jar',b[0],'ssrm.jar'),('SDHMS.apk',b[1],'SamsungDeviceHealthManagerService.apk')]:
+            p=tmp/name;run('java','-jar',apktool,'b','-f','-p',folder.parent/'framework','-o',p,folder);report['ssrm'][name]=s.validate_archive(p);dest=find(system(work),destname);os.replace(p,dest);save()
+            for p2 in [dest.with_name(dest.name+'.prof'),dest.with_name(dest.name+'.bprof')]:p2.unlink(missing_ok=True)
+            if (dest.parent/'oat').is_dir():shutil.rmtree(dest.parent/'oat')
+           # Preserve target hardware feature values directly from exact stock XML; no global 120->90 substitutions.
+           ff=system(work)/'etc/floating_feature.xml';raw=ff.read_text();sourceff=ET.parse(st/'floating_feature.xml');targettags=['SYSTEM_CONFIG_SIOP_POLICY_FILENAME','LCD_CONFIG_HFR_MODE','LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE','LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE_NS','LCD_SUPPORT_AMOLED_DISPLAY','LCD_CONFIG_HFR_DEFAULT_REFRESH_RATE','LCD_CONFIG_CONTROL_AUTO_BRIGHTNESS','LCD_CONFIG_AUTO_BRIGHTNESS_LEVEL','COMMON_CONFIG_MDNIE_MODE'];changes={}
+           for suffix in targettags:
+            tag='SEC_FLOATING_FEATURE_'+suffix;v=[x.text.strip() for x in sourceff.iter(tag) if x.text and x.text.strip()]
+            if not v:continue
+            need(len(set(v))==1,'Ambiguous stock FF '+tag);value=v[0];pattern=re.compile(r'(<'+tag+r'>)[^<]*(</'+tag+r'>)');raw,n=pattern.subn(lambda m:m[1]+value+m[2],raw)
+            if n==0:
+             end=re.search(r'</[^>]+>\s*$',raw);need(end is not None,'No XML closing root');raw=raw[:end.start()]+f'<{tag}>{value}</{tag}>\n'+raw[end.start():]
+            else:need(n==1,'Duplicate FF '+tag)
+            changes[tag]=value
+           tree=ET.fromstring(raw);need(changes.get('SEC_FLOATING_FEATURE_SYSTEM_CONFIG_SIOP_POLICY_FILENAME')=='siop_m14x_s5e8535','Stock SIOP not installed');need(changes.get('SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE')=='60,90','Stock 60/90 config not confirmed');need(changes.get('SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_MODE')=='2','HFR mode mismatch');need(changes.get('SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_DEFAULT_REFRESH_RATE')=='90','Stock default refresh rate not 90');need(changes.get('SEC_FLOATING_FEATURE_LCD_CONFIG_CONTROL_AUTO_BRIGHTNESS')=='2','Stock automatic brightness config mismatch');tmpff=ff.with_suffix('.luna.tmp');tmpff.write_text(raw);os.replace(tmpff,ff);report['display']={'stock_floating_features':changes,'default_hz_profile':90,'actual_default_hz':'stock XML default 90; device test required, not a forced 90Hz mode','framework':'ReCoreUI HFR + brightness patches attempted'}
+           # Keep known stock QMG if Samsung uses QMG; ZIP assets included in report. Install ZIP only if original firmware already had corresponding ZIP and no QMG.
+           media=system(work)/'media';sm=system(stock)/'media';media.mkdir(exist_ok=True)
+           for zname,qmgs in [('bootanimation.zip',['bootsamsung.qmg','bootsamsungloop.qmg']),('shutdownanimation.zip',['shutdown.qmg'])]:
+            if (sm/zname).is_file() and (media/zname).is_file() and not any((sm/q).exists() or (media/q).exists() for q in qmgs):
+             shutil.copyfile(out/'animations'/zname,media/zname);report['animation'][zname]='ZIP candidate installed; runtime test required'
+            else:
+             for q in qmgs:
+              if (sm/q).is_file() and (media/q).is_file():shutil.copyfile(sm/q,media/q)
+             report['animation'][zname]='QMG/unknown player: stock fallback retained; original LUNA ZIP asset generated';report['blockers'].append(zname+': Samsung player compatibility not verified')
+           # Conservative optional app removal only (no Knox, SDHMS, Google services, IMS or security components).
+           removed=[]
+           for sy in (system(work),work/'product'):
+            for group in ('app','priv-app'):
+             for name in ('FBAppManager_NS','FBInstaller_NS','FBServices','Upday','OneDrive_Samsung_v3','YouTube','BardShell'):
+              p=sy/group/name
+              if p.is_dir() and not p.is_symlink():shutil.rmtree(p);removed.append(str(p.relative_to(work)))
+           report['debloat_removed']=removed
+           # Branding is confined to a new LUNA property, not a device fingerprint spoof.
+           prop=system(work)/'build.prop';need(prop.is_file(),'Missing system build.prop');text=prop.read_text();need(not re.search(r'^ro\.luna\.version=',text,re.M),'Duplicate LUNA property');p=prop.with_suffix('.luna.tmp');p.write_text(text.rstrip()+'\nro.luna.version=2.0.0-engineering\n');os.replace(p,prop)
+           report['play_store_present']=any(p.is_file() for p in work.rglob('Phonesky.apk'))
+           root_names={'magisk','magisk.apk','kernelsu','ksud','su','supersu.apk','apatch','bakasu'}
+           report['root_name_audit']=[str(p.relative_to(work)) for p in work.rglob('*') if p.name.lower() in root_names]
+           if report['root_name_audit']:report['blockers'].append('Root-related filename review required')
+           if not report['play_store_present']:report['blockers'].append('Play Store APK not found under expected name')
+           # Inspect actual APK signing, never bypass verification or sign with a public test key.
+           signer=shutil.which('apksigner')
+           if signer:
+            for label,path in [('original_sdhms',dt/'SamsungDeviceHealthManagerService.apk'),('candidate_sdhms',find(system(work),'SamsungDeviceHealthManagerService.apk'))]:
+             proc=subprocess.run([signer,'verify','--print-certs',str(path)],capture_output=True,text=True);report['ssrm'][label+'_signature']={'exit':proc.returncode,'details':(proc.stdout+proc.stderr)[-5000:]}
+           else:report['ssrm']['signature_check']='apksigner unavailable; no signature claim'
+           # Report existing NFC/BT/IMS components rather than copying HAL libraries across incompatible framework ABIs.
+           for feature,regex in [('nfc','nfc|nxp'),('bluetooth','bluetooth|com.android.bt'),('ims','imsservice|imss|imssettings|epdg')]:
+            entries={}
+            for label,root in [('stock',stock),('candidate',work)]:
+             entries[label]=sorted(str(p.relative_to(root)) for p in root.rglob('*') if p.is_file() and re.search(regex,p.name,re.I))[:120]
+            report[feature]={'files':entries,'status':'inventory only; functional adaptation and hardware test required'}
+           # Rootless does not imply bank-app integrity. No signature verification bypass or signing with public testkeys.
+           report['blockers']+=['Rebuilt SDHMS APK/other upstream APKs require coherent trusted signing; original Samsung private key unavailable','AVB, VINTF, SELinux and device tests not completed','NFC, Bluetooth, IMS, minimum brightness, smoothness and battery behavior not device-verified','OTA recovery install and signing not qualified'];report['status']='INTEGRATION_CANDIDATE_NOT_FLASHABLE';save()
+          except Exception as ex:report['error']=str(ex);save();raise
+          LUNA_FILE_FINALIZE_PY
+          cat > "$LUNA_CODE/image_gate.py" <<'LUNA_FILE_IMAGE_GATE_PY'
+          import sys,os,json,hashlib,struct,re
+          from pathlib import Path
+          import luna_engine as e
+          out=Path(os.environ['LUNA_RESULT']);d=Path(sys.argv[1]);stage=sys.argv[2];stock=json.loads((out/'stock-intake.json').read_text());report_path=out/'image-gate.json'
+          def digest(p):
+           with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def feature(p):
+           with p.open('rb') as f:f.seek(1024);b=f.read(128)
+           assert b[:4]==b'\xe2\xe1\xf5\xe0',p
+           return {'block_bits':b[12],'incompat':struct.unpack_from('<I',b,80)[0]}
+          if stage=='before':
+           r={'status':'IMAGES_CREATED_NOT_FLASHABLE','flashable':False,'images':{},'errors':[],'limit_bytes':stock['lp']['group_size']}
+           for p in sorted(d.glob('*.img')):
+            name=p.stem;h=digest(p);size=p.stat().st_size;r['images'][name]={'sha256':h,'bytes':size,'features':feature(p)}
+            if name in ('vendor','odm','vendor_dlkm','system_dlkm','odm_dlkm'):
+             if h!=stock['partitions'][name]['sha256']:r['errors'].append('Stock hash mismatch: '+name)
+           for name in stock['partitions']:
+            if name not in r['images']:r['errors'].append('Missing stock logical partition '+name)
+           for name in r['images']:
+            if name not in stock['partitions']:r['errors'].append('Unmapped logical partition '+name)
+           total=sum((v['bytes']+4095)//4096*4096 for v in r['images'].values());r['total_bytes']=total;r['margin_bytes']=r['limit_bytes']-total
+           if total>r['limit_bytes']:r['errors'].append('M14 group capacity exceeded')
+           # Compatibility: compare candidate features against exact original M14 system/product feature masks captured during intake.
+           for name in ('system','product','system_ext'):
+            if name not in r['images'] or name not in stock['partitions']:continue
+            orig=stock['partitions'][name]['features'];new=r['images'][name]['features'];extra=new['incompat']&~orig['incompat']
+            if extra or new['block_bits']!=orig['block_bits']:r['errors'].append(f'{name}: unverified EROFS bits {extra:#x} or block size')
+           report_path.write_text(json.dumps(r,indent=2)+'\n');assert not r['errors'],r['errors']
+          else:
+           r=json.loads(report_path.read_text());p=d/'super.img';lp=e.inspect_lp(p);r['super_sha256']=digest(p);r['super_bytes']=p.stat().st_size;r['super_lp']=lp;r['status']='SUPER_CANDIDATE_CREATED_NOT_FLASHABLE'
+           # Verify every logical extent after lpmake, independent of upstream zip packaging.
+           parts={re.sub(r'_[ab]$','',x['name']):x for x in lp['slots'][0]['partitions'] if x['size']}
+           assert parts.keys()==r['images'].keys(),(parts.keys(),r['images'].keys())
+           with p.open('rb') as f:
+            for n,x in parts.items():
+             h=hashlib.sha256();left=r['images'][n]['bytes'];assert x['size']>=left
+             for ex in x['extents']:
+              count=min(left,ex['sectors']*512);left-=count
+              if ex['type']==0:f.seek(ex['target']*512)
+              while count:
+               k=min(count,1024*1024);b=e.readn(f,k) if ex['type']==0 else bytes(k);h.update(b);count-=k
+             assert left==0 and h.hexdigest()==r['images'][n]['sha256'],'Super partition hash mismatch '+n
+           report_path.write_text(json.dumps(r,indent=2)+'\n')
+          LUNA_FILE_IMAGE_GATE_PY
+          cat > "$LUNA_CODE/luna_hooks.sh" <<'LUNA_FILE_LUNA_HOOKS_SH'
+          LUNA_EXTRACT_ROM() {
+            local SIDE MODEL_ID ROOT P NAME
+            mkdir -p "$LUNA_RAW"
+            for SIDE in stock donor; do
+              if [[ "$SIDE" == stock ]]; then MODEL_ID="$STOCK_MODEL"; else MODEL_ID="$MODEL"; fi
+              ROOT="$WORKDIR/$MODEL_ID"
+              mkdir -p "$ROOT"
+              "$LUNA_PY" "$LUNA_CODE/intake.py" "$SIDE" "$ROOT" || return 1
+              for P in "$ROOT"/*.img; do
+                [[ -f "$P" ]] || continue
+                NAME="$(basename "$P" .img)"
+                # Original M14 OEM images are copied out before any patch/repack.
+                if [[ "$SIDE" == stock && "$NAME" =~ ^(vendor|odm|vendor_dlkm|system_dlkm|odm_dlkm)$ ]]; then
+                  cp --reflink=auto "$P" "$LUNA_RAW/$NAME.img" || return 1
+                fi
+                UNPACK_PARTITION "$P" "$MODEL_ID" || return 1
+                rm -f "$P"
+              done
+            done
+            # Check actual system build identity and SDK before upstream patches.
+            "$LUNA_PY" - "$STOCK_FW" "$SOURCE_FW" <<'LUNA_CHECK'
+          from pathlib import Path
+          import sys
+          for p,b,sdk in [(Path(sys.argv[1]),'M146BXXSFDZI1','35'),(Path(sys.argv[2]),'S721BXXSEDZI1','36')]:
+           props={}
+           for f in (p/'system/system/build.prop',p/'system/build.prop'):
+            if f.is_file():
+             for l in f.read_text(errors='replace').splitlines():
+              if '=' in l and not l.startswith('#'):k,v=l.split('=',1);props[k]=v
+           assert props.get('ro.build.version.sdk')==sdk,(p,'SDK mismatch')
+           assert any(b in v for k,v in props.items() if 'fingerprint' in k or 'incremental' in k or 'display.id' in k),(p,'build mismatch')
+          LUNA_CHECK
+          }
+          LUNA_FINALIZE() {
+            "$LUNA_PY" "$LUNA_CODE/finalize.py" "$WORKSPACE" "$STOCK_FW" "$SOURCE_FW" || return 1
+            mkdir -p "$DIROUT"
+            # Repack only donor system/product/system_ext; vendor etc are exact original stock images.
+            for part in system product system_ext; do
+              [[ -d "$WORKSPACE/$part" ]] || continue
+              REPACK_PARTITION "$part" erofs "$DIROUT" "$WORKSPACE" || return 1
+              fsck.erofs "$DIROUT/$part.img" || return 1
+            done
+            for img in "$LUNA_RAW"/*.img; do
+              [[ -f "$img" ]] || return 1
+              cp --reflink=auto "$img" "$DIROUT/" || return 1
+            done
+            "$LUNA_PY" "$LUNA_CODE/image_gate.py" "$DIROUT" before || return 1
+            BUILD_SUPER_IMAGE || return 1
+            "$LUNA_PY" "$LUNA_CODE/image_gate.py" "$DIROUT" after || return 1
+            LOG_INFO "LUNA engineering super candidate created, NOT FLASHABLE. No ZIP installer or release publication."
+          }
+          LUNA_FILE_LUNA_HOOKS_SH
+          python3 -m compileall -q "$LUNA_CODE"
+          bash -n "$LUNA_CODE/luna_hooks.sh"
+          python3 "$LUNA_CODE/luna85_ssrm.py" --smoke
+          /usr/bin/python3 "$LUNA_CODE/animations.py" "$LUNA_RESULT/animations"
+          printf '%s
+          ' '{"flashable":false,"publish":false,"channel":"engineering","target":"m14x","version":"2.0.0","android":16,"one_ui":"8.5","ota_status":"blocked_until_recovery_and_signing_verified"}' > "$LUNA_RESULT/ota-release-template.json"
+      - name: Fetch and adapt pinned ReCoreUI engine
+        run: |
+          set -euo pipefail
+          repo="$RUNNER_TEMP/recore"
+          git init "$repo"
+          git -C "$repo" remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+          git -C "$repo" fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+          git -C "$repo" checkout --detach FETCH_HEAD
+          test "$(git -C "$repo" rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+          python3 "$LUNA_CODE/prepare.py" "$repo"
+          bash -n "$repo/build.sh"
+          bash -n "$repo/scripts/main/make_workspace.sh"
+          bash -n "$repo/scripts/unpack_fw.sh"
+          bash -n "$repo/scripts/luna_hooks.sh"
+          git -C "$repo" diff --stat > "$LUNA_RESULT/engine-changes.txt"
+      - name: Build verified two-firmware engineering candidate
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/luna-venv/bin:$PATH"
+          export LUNA_PY="$RUNNER_TEMP/luna-venv/bin/python"
+          cd "$RUNNER_TEMP/recore"
+          # Do not run the original release packager. LUNA_FINALIZE performs gated candidate repack.
+          sudo --preserve-env=LUNA_CODE,LUNA_RESULT,LUNA_RAW,LUNA_PY,GITHUB_ACTIONS,RUNNER_TEMP env PATH="$PATH" bash build.sh --build m14x 2>&1 | tee "$LUNA_RESULT/build.log"
+      - name: Summarize gates
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$LUNA_RESULT"
+          python3 - <<'PYREPORT'
+          import json,os
+          from pathlib import Path
+          p=Path(os.environ['LUNA_RESULT']);r={'flashable':False,'release':False,'status':'STOPPED_OR_INCOMPLETE','reports':[]}
+          for f in sorted(p.glob('*.json')):
+           if f.name=='summary.json':continue
+           r['reports'].append(f.name)
+           if f.name=='image-gate.json':
+            j=json.loads(f.read_text());r['status']=j.get('status',r['status'])
+            if j.get('errors'):r['status']='BLOCKED_NOT_FLASHABLE'
+          (p/'summary.json').write_text(json.dumps(r,indent=2)+'\n')
+          print(json.dumps(r,indent=2))
+          PYREPORT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: LUNA85-INTEGRATED-NOT-FLASHABLE
+          path: LUNA85_FULL_RESULT/
+          if-no-files-found: warn
