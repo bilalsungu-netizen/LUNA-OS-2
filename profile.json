@@ -1,0 +1,399 @@
+{
+  "project": "LUNA OS 2.0 Lite",
+  "status": "R3_STOCK_PROFILE_NOT_FLASHABLE",
+  "upstream": "https://github.com/devcore94/MonsterROM.git",
+  "branch": "seventeen",
+  "max_zip_bytes": 4000000000,
+  "ram_gib": 4,
+  "policy": {
+    "root": false,
+    "selinux": "enforcing",
+    "preserve_encryption": true,
+    "automatic_ota": "not_qualified",
+    "preserve_stock_kernel_cohort": true,
+    "disable_avb": false
+  },
+  "known_variables": {
+    "TARGET_NAME": "Galaxy M14 5G",
+    "TARGET_CODENAME": "m14x",
+    "TARGET_PLATFORM": "exynos1330",
+    "TARGET_PLATFORM_SDK_VERSION": "35",
+    "TARGET_PRODUCT_SHIPPING_API_LEVEL": "33",
+    "TARGET_OS_SINGLE_SYSTEM_IMAGE": "essi",
+    "TARGET_OS_FILE_SYSTEM_TYPE": "erofs",
+    "TARGET_OS_BUILD_SYSTEM_EXT_PARTITION": "false",
+    "TARGET_USE_DYNAMIC_PARTITIONS": "true",
+    "TARGET_SUPER_PARTITION_SIZE": "8287944704",
+    "TARGET_GROUP_BASIC_SIZE": "8283750400",
+    "TARGET_SUPER_GROUP_NAME": "group_basic",
+    "TARGET_DISABLE_AVB_SIGNING": "false",
+    "TARGET_INCLUDE_PATCHED_VBMETA": "false",
+    "TARGET_KEEP_ORIGINAL_SIGN": "true",
+    "SOURCE_PLATFORM_SDK_VERSION": "37",
+    "SOURCE_PRODUCT_SHIPPING_API_LEVEL": "35",
+    "SOURCE_SUPER_GROUP_NAME": "group_basic",
+    "TARGET_BLUETOOTH_SUPPORT_A2DPSINK_PROFILE": "false",
+    "SOURCE_BLUETOOTH_SUPPORT_A2DPSINK_PROFILE": "false",
+    "TARGET_COMMON_CONFIG_MDNIE_MODE": "0",
+    "TARGET_LCD_CONFIG_CONTROL_AUTO_BRIGHTNESS": "2",
+    "TARGET_LCD_CONFIG_HFR_DEFAULT_REFRESH_RATE": "90",
+    "TARGET_LCD_CONFIG_HFR_MODE": "2",
+    "TARGET_FINGERPRINT_CONFIG_SENSOR": "capacitive_powerkey_phone",
+    "TARGET_DVFSAPP_CONFIG_SSRM_POLICY_FILENAME": "siop_m14x_s5e8535",
+    "TARGET_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE": "60,90",
+    "TARGET_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE_NS": "60",
+    "TARGET_AUDIO_SUPPORT_DUAL_SPEAKER": "false",
+    "SOURCE_LCD_CONFIG_CONTROL_AUTO_BRIGHTNESS": "5",
+    "SOURCE_LCD_CONFIG_HFR_DEFAULT_REFRESH_RATE": "90",
+    "SOURCE_LCD_CONFIG_HFR_MODE": "1",
+    "SOURCE_FINGERPRINT_CONFIG_SENSOR": "capacitive_powerkey_phone",
+    "SOURCE_DVFSAPP_CONFIG_SSRM_POLICY_FILENAME": "siop_a17x_s5e8535",
+    "SOURCE_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE": "60,90",
+    "SOURCE_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE_NS": "60",
+    "SOURCE_AUDIO_SUPPORT_DUAL_SPEAKER": "false"
+  },
+  "reference_target_variables": {
+    "TARGET_COMMON_SUPPORT_EMBEDDED_SIM": "false"
+  },
+  "review_required": [
+    "A17-specific source feature config and native ABI providers",
+    "M14 stock kernel, module, AVB and userdata compatibility",
+    "SDK37 framework patches matching A17 exact APK/JAR bytes",
+    "VINTF and SELinux enforcing tests",
+    "NFC/IMS/VaultKeeper/EngMode ABI differences",
+    "OTA signer and recovery permissions",
+    "safe debloat and compressed size"
+  ],
+  "target": {
+    "model": "SM-M146B",
+    "csc": "TUR",
+    "build": "M146BXXSFDZI1",
+    "platform": "erd8535",
+    "sdk": "35",
+    "vendor_sdk": "33",
+    "first_api": "33",
+    "board_first_api": "33",
+    "super_sha256": "285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b",
+    "partitions": {
+      "system": {
+        "size": 5517877248,
+        "sha256": "09aef060768c986bd2ac0d05cd16b05205fa9e1eed7b09274cfdf93f4c673062",
+        "filesystem": "erofs"
+      },
+      "odm": {
+        "size": 1396736,
+        "sha256": "8369e600534fcb7bcfe59a2ffbc5136cf818c3c76f3b38e127af417befa8756d",
+        "filesystem": "erofs"
+      },
+      "product": {
+        "size": 1646886912,
+        "sha256": "48a4b1f9946ae5db6d58575218625610dac68a689674cf2eb04f27788ed82355",
+        "filesystem": "erofs"
+      },
+      "system_dlkm": {
+        "size": 348160,
+        "sha256": "2f87c5210df1ccfd21e009c28d4d9b72d4b04843810b4c638aaa7670d920f9fa",
+        "filesystem": "erofs"
+      },
+      "vendor": {
+        "size": 685383680,
+        "sha256": "84c452357d52ffc5e8975a970fb505fa3eb4ef34e00fbdc6e9ec53dade865083",
+        "filesystem": "erofs"
+      },
+      "vendor_dlkm": {
+        "size": 348160,
+        "sha256": "c53d4035671c89f8d80cdbb5848f163f785a29b580dd863fe130abe47bb7d6a2",
+        "filesystem": "erofs"
+      }
+    }
+  },
+  "donor": {
+    "model": "SM-A176B",
+    "csc": "TUR",
+    "build": "A176BXXU8DZJ5",
+    "platform": "erd8535",
+    "sdk": "37",
+    "vendor_sdk": "33",
+    "first_api": "35",
+    "board_first_api": "33",
+    "super_sha256": "e1f11c320a110e20fa3cd0a0dc45e7449b2cc2bef4b985503f804e6844a36ee4",
+    "partitions": {
+      "system": {
+        "size": 6187302912,
+        "sha256": "154d27141dc35ae3a0ae3d66f21f80372181526b68706cc6ab25a80814f3d3e7",
+        "filesystem": "erofs"
+      },
+      "odm": {
+        "size": 1400832,
+        "sha256": "78aa4cc76277750f4ac61526fb115cbcaf5286a46b031449e4474ca921dec8a7",
+        "filesystem": "erofs"
+      },
+      "product": {
+        "size": 2391171072,
+        "sha256": "f3f5b1e77f9616e5d52792d899fc36443706a2087dbc79505f5d95a50554d968",
+        "filesystem": "erofs"
+      },
+      "system_dlkm": {
+        "size": 348160,
+        "sha256": "deeb8db6a3c1d75530d04d1bf6efa9dd0e2ccd849f793d75692b39b4c60859f4",
+        "filesystem": "erofs"
+      },
+      "vendor": {
+        "size": 672333824,
+        "sha256": "ea07dbb883bb85472354daaf9048c865ad17cd79921f27df234ecdfd7e8f2962",
+        "filesystem": "erofs"
+      },
+      "vendor_dlkm": {
+        "size": 348160,
+        "sha256": "6b0a07917a4e42a31df5932e2d31a8bb547da77a27735bb4b25f30cb5d8f7ecb",
+        "filesystem": "erofs"
+      }
+    }
+  },
+  "r2_evidence": {
+    "TARGET_COMMON_CONFIG_MDNIE_MODE": {
+      "value": "0",
+      "basis": "SEC_FLOATING_FEATURE_COMMON_CONFIG_MDNIE_MODE",
+      "super_sha256": "285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b"
+    },
+    "TARGET_LCD_CONFIG_CONTROL_AUTO_BRIGHTNESS": {
+      "value": "2",
+      "basis": "SEC_FLOATING_FEATURE_LCD_CONFIG_CONTROL_AUTO_BRIGHTNESS",
+      "super_sha256": "285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b"
+    },
+    "TARGET_LCD_CONFIG_HFR_DEFAULT_REFRESH_RATE": {
+      "value": "90",
+      "basis": "SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_DEFAULT_REFRESH_RATE",
+      "super_sha256": "285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b"
+    },
+    "TARGET_LCD_CONFIG_HFR_MODE": {
+      "value": "2",
+      "basis": "SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_MODE",
+      "super_sha256": "285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b"
+    },
+    "TARGET_BLUETOOTH_SUPPORT_A2DPSINK_PROFILE": {
+      "value": "false",
+      "basis": "bluetooth.profile.a2dp.sink.enabled",
+      "super_sha256": "285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b"
+    },
+    "TARGET_FINGERPRINT_CONFIG_SENSOR": {
+      "value": "capacitive_powerkey_phone",
+      "basis": {
+        "tag": "SEC_FLOATING_FEATURE_BIOAUTH_CONFIG_FINGERPRINT_FEATURES",
+        "files": {
+          "system/system/etc/floating_feature.xml": "capacitive_powerkey_phone"
+        }
+      },
+      "super_sha256": "285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b"
+    },
+    "TARGET_DVFSAPP_CONFIG_SSRM_POLICY_FILENAME": {
+      "value": "siop_m14x_s5e8535",
+      "basis": {
+        "tag": "SEC_FLOATING_FEATURE_SYSTEM_CONFIG_SIOP_POLICY_FILENAME",
+        "files": {
+          "system/system/etc/floating_feature.xml": "siop_m14x_s5e8535",
+          "vendor/etc/floating_feature.xml": "siop_m14x_s5e8535"
+        }
+      },
+      "super_sha256": "285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b"
+    },
+    "TARGET_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE": {
+      "value": "60,90",
+      "basis": {
+        "tag": "SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE",
+        "files": {
+          "system/system/etc/floating_feature.xml": "60,90",
+          "vendor/etc/floating_feature.xml": "60,90"
+        }
+      },
+      "super_sha256": "285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b"
+    },
+    "TARGET_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE_NS": {
+      "value": "60",
+      "basis": {
+        "tag": "SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE_NS",
+        "files": {
+          "vendor/etc/floating_feature.xml": "60"
+        }
+      },
+      "super_sha256": "285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b"
+    },
+    "TARGET_AUDIO_SUPPORT_DUAL_SPEAKER": {
+      "value": "false",
+      "basis": {
+        "tag": "SEC_FLOATING_FEATURE_AUDIO_NUMBER_OF_SPEAKER",
+        "files": {
+          "system/system/etc/floating_feature.xml": "1",
+          "vendor/etc/floating_feature.xml": "1"
+        },
+        "derivation": "one speaker => not dual speaker"
+      },
+      "super_sha256": "285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b"
+    },
+    "SOURCE_LCD_CONFIG_CONTROL_AUTO_BRIGHTNESS": {
+      "value": "5",
+      "basis": "SEC_FLOATING_FEATURE_LCD_CONFIG_CONTROL_AUTO_BRIGHTNESS",
+      "super_sha256": "e1f11c320a110e20fa3cd0a0dc45e7449b2cc2bef4b985503f804e6844a36ee4"
+    },
+    "SOURCE_LCD_CONFIG_HFR_DEFAULT_REFRESH_RATE": {
+      "value": "90",
+      "basis": "SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_DEFAULT_REFRESH_RATE",
+      "super_sha256": "e1f11c320a110e20fa3cd0a0dc45e7449b2cc2bef4b985503f804e6844a36ee4"
+    },
+    "SOURCE_LCD_CONFIG_HFR_MODE": {
+      "value": "1",
+      "basis": "SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_MODE",
+      "super_sha256": "e1f11c320a110e20fa3cd0a0dc45e7449b2cc2bef4b985503f804e6844a36ee4"
+    },
+    "SOURCE_BLUETOOTH_SUPPORT_A2DPSINK_PROFILE": {
+      "value": "false",
+      "basis": "bluetooth.profile.a2dp.sink.enabled",
+      "super_sha256": "e1f11c320a110e20fa3cd0a0dc45e7449b2cc2bef4b985503f804e6844a36ee4"
+    },
+    "SOURCE_FINGERPRINT_CONFIG_SENSOR": {
+      "value": "capacitive_powerkey_phone",
+      "basis": {
+        "tag": "SEC_FLOATING_FEATURE_BIOAUTH_CONFIG_FINGERPRINT_FEATURES",
+        "files": {
+          "system/system/etc/floating_feature.xml": "capacitive_powerkey_phone"
+        }
+      },
+      "super_sha256": "e1f11c320a110e20fa3cd0a0dc45e7449b2cc2bef4b985503f804e6844a36ee4"
+    },
+    "SOURCE_DVFSAPP_CONFIG_SSRM_POLICY_FILENAME": {
+      "value": "siop_a17x_s5e8535",
+      "basis": {
+        "tag": "SEC_FLOATING_FEATURE_SYSTEM_CONFIG_SIOP_POLICY_FILENAME",
+        "files": {
+          "system/system/etc/floating_feature.xml": "siop_a17x_s5e8535",
+          "vendor/etc/floating_feature.xml": "siop_a17x_s5e8535"
+        }
+      },
+      "super_sha256": "e1f11c320a110e20fa3cd0a0dc45e7449b2cc2bef4b985503f804e6844a36ee4"
+    },
+    "SOURCE_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE": {
+      "value": "60,90",
+      "basis": {
+        "tag": "SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE",
+        "files": {
+          "system/system/etc/floating_feature.xml": "60,90",
+          "vendor/etc/floating_feature.xml": "60,90"
+        }
+      },
+      "super_sha256": "e1f11c320a110e20fa3cd0a0dc45e7449b2cc2bef4b985503f804e6844a36ee4"
+    },
+    "SOURCE_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE_NS": {
+      "value": "60",
+      "basis": {
+        "tag": "SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE_NS",
+        "files": {
+          "vendor/etc/floating_feature.xml": "60"
+        }
+      },
+      "super_sha256": "e1f11c320a110e20fa3cd0a0dc45e7449b2cc2bef4b985503f804e6844a36ee4"
+    },
+    "SOURCE_AUDIO_SUPPORT_DUAL_SPEAKER": {
+      "value": "false",
+      "basis": {
+        "tag": "SEC_FLOATING_FEATURE_AUDIO_NUMBER_OF_SPEAKER",
+        "files": {
+          "system/system/etc/floating_feature.xml": "1",
+          "vendor/etc/floating_feature.xml": "1"
+        },
+        "derivation": "one speaker => not dual speaker"
+      },
+      "super_sha256": "e1f11c320a110e20fa3cd0a0dc45e7449b2cc2bef4b985503f804e6844a36ee4"
+    }
+  },
+  "remaining_required_variables": [
+    "SOURCE_AUDIO_SUPPORT_ACH_RINGTONE",
+    "SOURCE_AUDIO_SUPPORT_VIRTUAL_VIBRATION_SOUND",
+    "SOURCE_BLUETOOTH_SUPPORT_A2DP_SBM",
+    "SOURCE_BLUETOOTH_SUPPORT_HEAD_SAR_BACKOFF",
+    "SOURCE_BLUETOOTH_SUPPORT_XLNA_CONTROL",
+    "SOURCE_BOARD_API_LEVEL",
+    "SOURCE_CAMERA_SUPPORT_CAMERAX_EXTENSION",
+    "SOURCE_CAMERA_SUPPORT_CUTOUT_PROTECTION",
+    "SOURCE_CAMERA_SUPPORT_MASS_APP_FLAVOR",
+    "SOURCE_CAMERA_SUPPORT_SDK_SERVICE",
+    "SOURCE_COMMON_CONFIG_MDNIE_MODE",
+    "SOURCE_COMMON_SUPPORT_DYN_RESOLUTION_CONTROL",
+    "SOURCE_COMMON_SUPPORT_EMBEDDED_SIM",
+    "SOURCE_DVFSAPP_CONFIG_DVFS_POLICY_FILENAME",
+    "SOURCE_FIRMWARE",
+    "SOURCE_LCD_CONFIG_COLOR_WEAKNESS_SOLUTION",
+    "SOURCE_LCD_SUPPORT_MDNIE_HW",
+    "SOURCE_RIL_SIM_CONFIG_MULTISIM_TRAYCOUNT",
+    "SOURCE_RIL_SUPPORT_WATERPROOF_SIM_TRAY_MSG",
+    "SOURCE_WLAN_CONFIG_CONNECTION_PERSONALIZATION",
+    "SOURCE_WLAN_CONFIG_CPU_CSTATE_DISABLE_THRESHOLD",
+    "SOURCE_WLAN_CONFIG_DATA_ACTIVITY_AFFINITY_BOOSTER_THRESHOLD",
+    "SOURCE_WLAN_CONFIG_DYNAMIC_SWITCH",
+    "SOURCE_WLAN_CONFIG_L1SS_DISABLE_THRESHOLD",
+    "SOURCE_WLAN_SUPPORT_80211AX",
+    "SOURCE_WLAN_SUPPORT_80211AX_6GHZ",
+    "SOURCE_WLAN_SUPPORT_APE_SERVICE",
+    "SOURCE_WLAN_SUPPORT_LOWLATENCY",
+    "SOURCE_WLAN_SUPPORT_MBO",
+    "SOURCE_WLAN_SUPPORT_MIMO",
+    "SOURCE_WLAN_SUPPORT_MOBILEAP_11AX",
+    "SOURCE_WLAN_SUPPORT_MOBILEAP_5G_BASEDON_COUNTRY",
+    "SOURCE_WLAN_SUPPORT_MOBILEAP_6G",
+    "SOURCE_WLAN_SUPPORT_MOBILEAP_DUALAP",
+    "SOURCE_WLAN_SUPPORT_MOBILEAP_OWE",
+    "SOURCE_WLAN_SUPPORT_MOBILEAP_POWER_SAVEMODE",
+    "SOURCE_WLAN_SUPPORT_MOBILEAP_PRIORITIZE_TRAFFIC",
+    "SOURCE_WLAN_SUPPORT_MOBILEAP_WIFISHARING_LITE",
+    "SOURCE_WLAN_SUPPORT_MOBILEAP_WIFI_CONCURRENCY",
+    "SOURCE_WLAN_SUPPORT_SWITCH_FOR_INDIVIDUAL_APPS",
+    "SOURCE_WLAN_SUPPORT_TWT_CONTROL",
+    "SOURCE_WLAN_SUPPORT_WIFI_TO_CELLULAR",
+    "TARGET_AUDIO_SUPPORT_ACH_RINGTONE",
+    "TARGET_AUDIO_SUPPORT_VIRTUAL_VIBRATION_SOUND",
+    "TARGET_BLUETOOTH_SUPPORT_A2DP_SBM",
+    "TARGET_BLUETOOTH_SUPPORT_HEAD_SAR_BACKOFF",
+    "TARGET_BLUETOOTH_SUPPORT_XLNA_CONTROL",
+    "TARGET_BOARD_API_LEVEL",
+    "TARGET_CAMERA_SUPPORT_CAMERAX_EXTENSION",
+    "TARGET_CAMERA_SUPPORT_CUTOUT_PROTECTION",
+    "TARGET_CAMERA_SUPPORT_MASS_APP_FLAVOR",
+    "TARGET_CAMERA_SUPPORT_SDK_SERVICE",
+    "TARGET_COMMON_SUPPORT_DYN_RESOLUTION_CONTROL",
+    "TARGET_COMMON_SUPPORT_EMBEDDED_SIM",
+    "TARGET_DVFSAPP_CONFIG_DVFS_POLICY_FILENAME",
+    "TARGET_FIRMWARE",
+    "TARGET_LCD_CONFIG_COLOR_WEAKNESS_SOLUTION",
+    "TARGET_LCD_SUPPORT_MDNIE_HW",
+    "TARGET_RIL_SIM_CONFIG_MULTISIM_TRAYCOUNT",
+    "TARGET_RIL_SUPPORT_WATERPROOF_SIM_TRAY_MSG",
+    "TARGET_WLAN_CONFIG_CONNECTION_PERSONALIZATION",
+    "TARGET_WLAN_CONFIG_CPU_CSTATE_DISABLE_THRESHOLD",
+    "TARGET_WLAN_CONFIG_DATA_ACTIVITY_AFFINITY_BOOSTER_THRESHOLD",
+    "TARGET_WLAN_CONFIG_DYNAMIC_SWITCH",
+    "TARGET_WLAN_CONFIG_L1SS_DISABLE_THRESHOLD",
+    "TARGET_WLAN_SUPPORT_80211AX",
+    "TARGET_WLAN_SUPPORT_80211AX_6GHZ",
+    "TARGET_WLAN_SUPPORT_APE_SERVICE",
+    "TARGET_WLAN_SUPPORT_LOWLATENCY",
+    "TARGET_WLAN_SUPPORT_MBO",
+    "TARGET_WLAN_SUPPORT_MIMO",
+    "TARGET_WLAN_SUPPORT_MOBILEAP_11AX",
+    "TARGET_WLAN_SUPPORT_MOBILEAP_5G_BASEDON_COUNTRY",
+    "TARGET_WLAN_SUPPORT_MOBILEAP_6G",
+    "TARGET_WLAN_SUPPORT_MOBILEAP_DUALAP",
+    "TARGET_WLAN_SUPPORT_MOBILEAP_OWE",
+    "TARGET_WLAN_SUPPORT_MOBILEAP_POWER_SAVEMODE",
+    "TARGET_WLAN_SUPPORT_MOBILEAP_PRIORITIZE_TRAFFIC",
+    "TARGET_WLAN_SUPPORT_MOBILEAP_WIFISHARING_LITE",
+    "TARGET_WLAN_SUPPORT_MOBILEAP_WIFI_CONCURRENCY",
+    "TARGET_WLAN_SUPPORT_SWITCH_FOR_INDIVIDUAL_APPS",
+    "TARGET_WLAN_SUPPORT_TWT_CONTROL",
+    "TARGET_WLAN_SUPPORT_WIFI_TO_CELLULAR"
+  ],
+  "r3_notes": [
+    "Source COMMON_CONFIG_MDNIE_MODE differs: system=37905, vendor=0; requires framework inspection.",
+    "ro.board.first_api_level=33 is not ro.board.api_level.",
+    "No firmware identifier fabricated; exact build hashes retained.",
+    "Candidate metadata only; existing adapter continues to block build."
+  ]
+}
