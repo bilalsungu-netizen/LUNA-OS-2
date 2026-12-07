@@ -1,0 +1,136 @@
+name: LUNA R585 signed stock SSRM source audit (NOT FLASHABLE)
+run-name: LUNA R585 signed M14 source audit
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Acquire exact original M14 APK and verify signing compatibility
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/luna-r585-signed-stock"
+          mkdir -p "$out"
+          work="$RUNNER_TEMP/luna-r585-stock"
+          mkdir -p "$work"
+          cd "$work"
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          bt="$sdk/build-tools/36.0.0"
+          if [[ ! -x "$bt/apksigner" || ! -x "$bt/aapt2" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'build-tools;36.0.0'
+          fi
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lz4 e2fsprogs
+          python3 -c 'import shutil; n=shutil.disk_usage(".").free; print("free GiB",n/2**30); assert n>=30*2**30,"Need 30 GiB free for exact stock source"'
+          git init engine
+          git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+          git -C engine fetch --depth 1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+          git -C engine checkout --detach FETCH_HEAD
+          test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+          cp engine/LICENSE "$out/engine-LICENSE.txt"
+          chmod +x engine/prebuilts/samloader/samloader engine/prebuilts/android-tools/{lpdump,lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+          cat > extract.py <<'PY_EXTRACT'
+          import sys, zipfile, tarfile, shutil
+          from pathlib import Path
+          fw,out=map(Path,sys.argv[1:])
+          with zipfile.ZipFile(fw) as z:
+              aps=[i for i in z.infolist() if Path(i.filename).name.startswith('AP_M146BXXSFDZI1') and i.filename.endswith(('.tar','.tar.md5'))]
+              if len(aps)!=1: raise RuntimeError('Unique exact stock AP missing')
+              found=0
+              with z.open(aps[0]) as f,tarfile.open(fileobj=f,mode='r|*') as t:
+                  for m in t:
+                      if m.isfile() and Path(m.name).name=='super.img.lz4':
+                          if found: raise RuntimeError('Duplicate super image')
+                          with t.extractfile(m) as src,out.open('xb') as dst:shutil.copyfileobj(src,dst,8*1024**2)
+                          if out.stat().st_size!=m.size:raise RuntimeError('Truncated image')
+                          found+=1
+              if found!=1:raise RuntimeError('Stock compressed super missing')
+          PY_EXTRACT
+          cat > audit.py <<'PY_AUDIT'
+          import sys, json, hashlib, zipfile, re, shutil, subprocess
+          from pathlib import Path
+          root,out,bt=map(Path,sys.argv[1:]);out.mkdir(exist_ok=True)
+          sha=lambda p: hashlib.file_digest(p.open('rb'),'sha256').hexdigest()
+          expected='f964713577cfdea11788c886fb084ae0cac9b311709bf6af305cf6915be4bd80'
+          cert='34df0e7a9f1cf1892e45c056b4973cd81ccf148a4050d11aea4ac5a65f900a42'
+          r={'status':'BLOCKED_UNTIL_STATIC_AUDIT','target':'SM-M146B / R5.8.3 R2','stock_build':'M146BXXSFDZI1','current_port_apk_sha256':'e79f839decd87462fb2f8254c033ccd923f2a6f5bb12d7580e13fdbe58293120','current_port_v1_cert_sha256':cert,'flashable':False,'runtime_verified':False,'apk_modified':False,'thermal_limits_modified':False}
+          def save(): (out/'report.json').write_text(json.dumps(r,indent=2)+'\n')
+          def run(name,args):
+              x=subprocess.run([str(a) for a in args],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+              (out/name).write_text(x.stdout);return x.returncode,x.stdout
+          save()
+          try:
+              hits=[p for p in root.rglob('SamsungDeviceHealthManagerService.apk') if p.is_file() and not p.is_symlink()]
+              if len(hits)!=1:raise RuntimeError('Unique stock Health APK missing')
+              apk=hits[0];r['stock_apk_sha256']=sha(apk)
+              if r['stock_apk_sha256']!=expected:raise RuntimeError('Stock Health APK differs from prior verified source')
+              r['stock_apk_exact']=True
+              with zipfile.ZipFile(apk) as z:
+                  if z.testzip() is not None:raise RuntimeError('Stock archive CRC failure')
+                  names=z.namelist();r['dex_entries']=[n for n in names if re.fullmatch(r'classes\d*\.dex',n)]
+                  r['native_libraries']=[n for n in names if n.startswith('lib/') and n.endswith('.so')]
+                  r['policy_entries']=[n for n in names if n.startswith(('assets/','res/raw/')) and re.search(r'siop_m14x_s5e8535|(?:siop|ssrm)_default|siop_model',n)]
+                  r['stock_policy_member_sha256']={n:hashlib.sha256(z.read(n)).hexdigest() for n in r['policy_entries']}
+              rc,s=run('stock-signature.txt',[bt/'apksigner','verify','--verbose','--print-certs',apk]);r['signature_verified']=rc==0
+              r['stock_signer_sha256']=re.findall(r'Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F]{64})',s)
+              r['same_signer_as_current_v1_cert']=r['signature_verified'] and r['stock_signer_sha256']==[cert]
+              rc,s=run('stock-badging.txt',[bt/'aapt2','dump','badging',apk]);r['badging_ok']=rc==0
+              r['package_line']=next((line for line in s.splitlines() if line.startswith('package:')),None)
+              r['sdk_and_libraries']=[line for line in s.splitlines() if line.startswith(('sdkVersion:','targetSdkVersion:','uses-library','native-code:'))]
+              rc,s=run('stock-manifest.txt',[bt/'aapt2','dump','xmltree',apk,'--file','AndroidManifest.xml']);r['manifest_ok']=rc==0
+              r['shared_uid_system_in_manifest']=bool(re.search(r'sharedUserId[^\n]*android\.uid\.system',s))
+              r['package_name_matches']=bool(re.search(r"name='com\.sec\.android\.sdhms'",r['package_line'] or ''))
+              r['preopt_inventory']=[{'path':str(p.relative_to(root)),'sha256':sha(p),'bytes':p.stat().st_size} for p in apk.parent.rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in ('.odex','.vdex','.art')]
+              r['static_candidate_checks_pass']=all((r['same_signer_as_current_v1_cert'],r['badging_ok'],r['manifest_ok'],r['shared_uid_system_in_manifest'],r['package_name_matches'],bool(r['dex_entries']),bool(r['policy_entries'])))
+              r['status']='ORIGINAL_SIGNED_STOCK_SOURCE_ACQUIRED_STATIC_ONLY' if r['static_candidate_checks_pass'] else 'ORIGINAL_STOCK_SOURCE_ACQUIRED_COMPATIBILITY_BLOCKED'
+              # Preserve exact vendor-signed bytes. Deliberately NOT an installable artifact.
+              shutil.copyfile(apk,out/'SamsungDeviceHealthManagerService.apk.bin');assert sha(out/'SamsungDeviceHealthManagerService.apk.bin')==expected
+              r['remaining_blockers']=['Android 17 framework and native/privileged-service compatibility not established','Stock JAR/odex and framework ABI dependencies must be evaluated; never copy stock odex to a different Android build','EROFS image and signed OTA not generated','Device thermal behavior untested']
+          except Exception as e:
+              r['status']='BLOCKED';r['error']=str(e);raise
+          finally:save()
+          PY_AUDIT
+          python3 -m py_compile extract.py audit.py
+          engine/prebuilts/samloader/samloader download --model SM-M146B --region TUR --version M146BXXSFDZI1/M146BOJMFDZI1/M146BXXSFDZI1/M146BXXSFDZI1 -o firmware.zip
+          python3 extract.py firmware.zip stock_super.img.lz4
+          rm firmware.zip
+          lz4 -d stock_super.img.lz4 stock_super.img
+          rm stock_super.img.lz4
+          if [[ $(od -An -tx1 -N4 stock_super.img | tr -d ' \n') == 3aff26ed ]]; then
+            engine/prebuilts/android-tools/simg2img stock_super.img stock_super.raw
+            rm stock_super.img
+            mv stock_super.raw stock_super.img
+          fi
+          printf '%s  %s\n' 285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b stock_super.img | sha256sum -c -
+          engine/prebuilts/android-tools/lpdump stock_super.img > "$out/stock-lpdump.txt"
+          mkdir parts
+          # Use known working all-partition unpack invocation; do not guess partition suffix.
+          engine/prebuilts/android-tools/lpunpack stock_super.img parts
+          rm stock_super.img
+          mapfile -t systems < <(find parts -maxdepth 1 -type f -regextype posix-extended -regex '.*/system(_[ab])?\.img' -size +4096c)
+          [[ ${#systems[@]} == 1 ]] || { echo 'Unique system partition missing'; exit 1; }
+          part="${systems[0]}"
+          find parts -maxdepth 1 -type f ! -name "$(basename "$part")" -delete
+          mkdir tree
+          magic=$(od -An -tx1 -j1024 -N4 "$part" | tr -d ' \n')
+          if [[ "$magic" == e2e1f5e0 ]]; then
+            engine/prebuilts/erofs-utils/fsck.erofs --extract=tree "$part"
+          elif [[ $(od -An -tx1 -j1080 -N2 "$part" | tr -d ' \n') == 53ef ]]; then
+            debugfs -R 'rdump / tree' "$part"
+          else
+            echo 'Unknown stock system filesystem'; exit 1
+          fi
+          python3 audit.py tree "$out" "$bt"
+      - name: Save small original-source audit only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUNA-R585-SIGNED-STOCK-SOURCE-NOT-FLASHABLE
+          path: luna-r585-signed-stock/
+          retention-days: 1
+          if-no-files-found: warn
