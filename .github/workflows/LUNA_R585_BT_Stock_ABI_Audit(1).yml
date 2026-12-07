@@ -1,0 +1,138 @@
+name: LUNA R585 Bluetooth VaultKeeper stock ABI audit (NOT FLASHABLE)
+run-name: LUNA R585 Bluetooth stock ABI audit
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Extract exact M14 stock VaultKeeper and compare ELF ABI
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/luna-r585-bt-stock"
+          mkdir -p "$out"
+          work="$RUNNER_TEMP/luna-r585-stock"
+          mkdir -p "$work"
+          cd "$work"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lz4 e2fsprogs binutils
+          python3 -c 'import shutil; n=shutil.disk_usage(".").free; print("free GiB",n/2**30); assert n>=30*2**30,"Need 30 GiB free for exact stock source"'
+          git init engine
+          git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+          git -C engine fetch --depth 1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+          git -C engine checkout --detach FETCH_HEAD
+          test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+          cp engine/LICENSE "$out/engine-LICENSE.txt"
+          chmod +x engine/prebuilts/samloader/samloader engine/prebuilts/android-tools/{lpdump,lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+          cat > extract.py <<'PY_EXTRACT'
+          import sys, zipfile, tarfile, shutil
+          from pathlib import Path
+          fw,out=map(Path,sys.argv[1:])
+          with zipfile.ZipFile(fw) as z:
+              aps=[i for i in z.infolist() if Path(i.filename).name.startswith('AP_M146BXXSFDZI1') and i.filename.endswith(('.tar','.tar.md5'))]
+              if len(aps)!=1: raise RuntimeError('Unique exact stock AP missing')
+              found=0
+              with z.open(aps[0]) as f,tarfile.open(fileobj=f,mode='r|*') as t:
+                  for m in t:
+                      if m.isfile() and Path(m.name).name=='super.img.lz4':
+                          if found: raise RuntimeError('Duplicate super image')
+                          with t.extractfile(m) as src,out.open('xb') as dst:shutil.copyfileobj(src,dst,8*1024**2)
+                          if out.stat().st_size!=m.size:raise RuntimeError('Truncated image')
+                          found+=1
+              if found!=1:raise RuntimeError('Stock compressed super missing')
+          PY_EXTRACT
+          cat > audit.py <<'PY_AUDIT'
+          import sys,json,hashlib,re,subprocess,shutil
+          from pathlib import Path
+
+          def elf(p):
+              def read(*args):
+                  return subprocess.check_output(['readelf',*args,str(p)],text=True)
+              h=read('-h'); d=read('-d'); sy=read('--dyn-syms','--wide')
+              imports=set(); exports=set()
+              for line in sy.splitlines():
+                  m=re.match(r'^\s*\d+:\s+[0-9a-fA-F]+\s+\d+\s+\S+\s+(GLOBAL|WEAK|UNIQUE)\s+(\S+)\s+(\S+)\s+(\S+)',line)
+                  if not m:continue
+                  bind,vis,ndx,name=m.groups();name=name.split('@')[0]
+                  if ndx=='UND':imports.add(name)
+                  elif vis in ('DEFAULT','PROTECTED'):exports.add(name)
+              return {'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'bytes':p.stat().st_size,'class':re.search(r'Class:\s*(\S+)',h).group(1),'machine':re.search(r'Machine:\s*([^\n]+)',h).group(1).strip(),'needed':re.findall(r'\(NEEDED\).*?\[(.*?)\]',d),'imports':sorted(imports),'exports':sorted(exports),'service_strings':sorted(set(x.decode('ascii','ignore') for x in re.findall(rb'vendor\.samsung\.hardware\.security\.vaultkeeper[\x21-\x7e]{0,120}',p.read_bytes())))[:100]}
+
+          CURRENT=json.loads('{"libvkjni.so":{"sha256":"d6e39251ff3e9f72fc4ff6f31ba0c6b72010e866286c3dd0b94ecb0685b66129","bytes":68072,"class":"ELF64","machine":"AArch64","needed":["libnativehelper.so","libvkmanager.so","libcutils.so","liblog.so","libc++.so","libc.so","libm.so","libdl.so"],"imports":["_ZN18VaultKeeperManager10initializeEPcS0_iS0_iS0_i","_ZN18VaultKeeperManager11getInstanceEPcS0_","_ZN18VaultKeeperManager12freeInstanceEv","_ZN18VaultKeeperManager12sensitiveBoxEiPcPi","_ZN18VaultKeeperManager13isInitializedEv","_ZN18VaultKeeperManager14encryptMessageEPciS0_Pi","_ZN18VaultKeeperManager16generateHotpCodeEv","_ZN18VaultKeeperManager16migrationStorageEv","_ZN18VaultKeeperManager17checkDataWritableEv","_ZN18VaultKeeperManager17verifyCertificateEPci","_ZN18VaultKeeperManager4readEiPcPi","_ZN18VaultKeeperManager5writeEiPciS0_iS0_i","_ZN18VaultKeeperManager7destroyEPci","_ZN18VaultKeeperManager7destroyEPciS0_i","_ZN18VaultKeeperManager7destroyEv","__android_log_print","__cxa_finalize","__errno","__strlen_chk","__strncpy_chk2","__system_property_get","__umask_chk","__vsnprintf_chk","access","atoi","chmod","fclose","feof","fgets","fopen","fputs","fread","free","fwrite","klog_write","localtime","memcpy","memset","mkdir","pclose","popen","strdup","strerror","strlen","strncmp","time","vsnprintf"],"exports":["Java_com_android_server_VaultKeeperService_nativeCheckDataWritable","Java_com_android_server_VaultKeeperService_nativeDestroy","Java_com_android_server_VaultKeeperService_nativeEncryptMessage","Java_com_android_server_VaultKeeperService_nativeGenerateHotpCode","Java_com_android_server_VaultKeeperService_nativeGetProcessName","Java_com_android_server_VaultKeeperService_nativeGetSystemSolution","Java_com_android_server_VaultKeeperService_nativeInitialize","Java_com_android_server_VaultKeeperService_nativeIsInitialized","Java_com_android_server_VaultKeeperService_nativeMigrationStorage","Java_com_android_server_VaultKeeperService_nativeRead","Java_com_android_server_VaultKeeperService_nativeSensitiveBox","Java_com_android_server_VaultKeeperService_nativeVerifyCertificate","Java_com_android_server_VaultKeeperService_nativeWrite","checkPropValue","getAndroidVersion","getApSerialNo","getBuildVersion","get_progname","get_vk_log","get_vtab_info","isAllZero","isEngBinary","isFacBinary","nClientPkgName","nClientPkgNameLen","nVaultName","nVaultNameLen","pVkm","print_hex_to_string","req_packet","result_true","rsp_packet","show_payload","vk_payload_push_item"],"service_strings":[]},"libvkmanager.so":{"sha256":"0fdf61d254ff10c50f9f5e9027e3d2f5e0ac1fb938637c086540f85ffb1596e4","bytes":51760,"class":"ELF64","machine":"AArch64","needed":["libutils.so","libcutils.so","liblog.so","libbase.so","libbinder_ndk.so","vendor.samsung.hardware.security.vaultkeeper-V1-ndk.so","libc++.so","libc.so","libm.so","libdl.so"],"imports":["AIBinder_decStrong","AServiceManager_getService","AStatus_delete","AStatus_isOk","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeper10fromBinderERKN3ndk10SpAIBinderE","_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED2Ev","_ZNSt3__119__shared_weak_count14__release_weakEv","_ZNSt3__122__libcpp_verbose_abortEPKcz","_ZdlPvm","_Znam","_Znwm","__android_log_print","__assert","__cxa_atexit","__cxa_finalize","__cxa_guard_acquire","__cxa_guard_release","__system_property_get","fclose","fopen","fread","getauxval","memcpy","memset","strcmp","strlen","strncmp"],"exports":["_ZGVN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeper4hashE","_ZN18VaultKeeperManager10initializeEPcS0_iS0_Pi","_ZN18VaultKeeperManager10initializeEPcS0_iS0_i","_ZN18VaultKeeperManager10initializeEPcS0_iS0_iS0_i","_ZN18VaultKeeperManager10initializeEPcS0_iS0_iS0_iS0_iS0_Pi","_ZN18VaultKeeperManager11getInstanceEPcS0_","_ZN18VaultKeeperManager11getInstanceEv","_ZN18VaultKeeperManager12freeInstanceEv","_ZN18VaultKeeperManager12sensitiveBoxEPciS0_Pi","_ZN18VaultKeeperManager12sensitiveBoxEiPcPi","_ZN18VaultKeeperManager12sensitiveBoxEiPciS0_Pi","_ZN18VaultKeeperManager13isInitializedEv","_ZN18VaultKeeperManager14encryptMessageEPciS0_Pi","_ZN18VaultKeeperManager16generateHotpCodeEv","_ZN18VaultKeeperManager16migrationStorageEv","_ZN18VaultKeeperManager17checkDataWritableEv","_ZN18VaultKeeperManager17verifyCertificateEPci","_ZN18VaultKeeperManager19pVaultKeeperManagerE","_ZN18VaultKeeperManager20checkClientVaultNameEv","_ZN18VaultKeeperManager4readEiPcPi","_ZN18VaultKeeperManager4readEiPciS0_Pi","_ZN18VaultKeeperManager5writeEiPci","_ZN18VaultKeeperManager5writeEiPciS0_Pi","_ZN18VaultKeeperManager5writeEiPciS0_iS0_i","_ZN18VaultKeeperManager5writeEiPciS0_iS0_iS0_iS0_Pi","_ZN18VaultKeeperManager7destroyEPci","_ZN18VaultKeeperManager7destroyEPciS0_i","_ZN18VaultKeeperManager7destroyEPciS0_iS0_i","_ZN18VaultKeeperManager7destroyEv","_ZN18VaultKeeperManager8prognameE","_ZN18VaultKeeperManagerC1EPcS0_","_ZN18VaultKeeperManagerC2EPcS0_","_ZN18VaultKeeperManagerD1Ev","_ZN18VaultKeeperManagerD2Ev","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeper4hashE"],"service_strings":["vendor.samsung.hardware.security.vaultkeeper-V1-ndk.so","vendor.samsung.hardware.security.vaultkeeper.ISehVaultKeeper/default"]},"vendor.samsung.hardware.security.vaultkeeper-V1-ndk.so":{"sha256":"4d1b08a06d7ded3693f0e1a15af25cb34e3fabfce6933e8190c93f49ca57ab05","bytes":85400,"class":"ELF64","machine":"AArch64","needed":["libbinder_ndk.so","libc++.so","libc.so","libm.so","libdl.so"],"imports":["AIBinder_Class_define","AIBinder_Class_getDescriptor","AIBinder_Class_setHandleShellCommand","AIBinder_Class_setOnDump","AIBinder_Class_setTransactionCodeToFunctionNameMap","AIBinder_Weak_delete","AIBinder_Weak_new","AIBinder_Weak_promote","AIBinder_associateClass","AIBinder_decStrong","AIBinder_dump","AIBinder_getClass","AIBinder_getUserData","AIBinder_incStrong","AIBinder_isRemote","AIBinder_markVintfStability","AIBinder_new","AIBinder_prepareTransaction","AIBinder_transact","AParcel_delete","AParcel_readBool","AParcel_readByteArray","AParcel_readInt32","AParcel_readStatusHeader","AParcel_readString","AParcel_readStrongBinder","AParcel_writeBool","AParcel_writeByteArray","AParcel_writeInt32","AParcel_writeStatusHeader","AParcel_writeString","AParcel_writeStrongBinder","AStatus_delete","AStatus_fromStatus","AStatus_isOk","AStatus_newOk","_ZNKSt3__119__shared_weak_count13__get_deleterERKSt9type_info","_ZNSt3__111__call_onceERVmPvPFvS2_E","_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc","_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED2Ev","_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_","_ZNSt3__119__shared_weak_count14__release_weakEv","_ZNSt3__119__shared_weak_count4lockEv","_ZNSt3__119__shared_weak_countD2Ev","_ZNSt3__122__libcpp_verbose_abortEPKcz","_ZNSt3__15mutex4lockEv","_ZNSt3__15mutex6unlockEv","_ZNSt3__15mutexD1Ev","_ZdlPvm","_Znwm","__assert","__cxa_atexit","__cxa_finalize","__cxa_guard_acquire","__cxa_guard_release","__cxa_pure_virtual","__system_property_get","atoi","free","getauxval","malloc","memcpy","memmove","memset","pthread_once","strcmp","strncmp"],"exports":["_ZGVN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeper4hashE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeper10descriptorE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeper10fromBinderERKN3ndk10SpAIBinderE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeper13writeToParcelEP7AParcelRKNSt3__110shared_ptrIS5_EE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeper14readFromParcelEPK7AParcelPNSt3__110shared_ptrIS5_EE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeper4hashE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeperC2Ev","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeperD0Ev","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeperD1Ev","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeperD2Ev","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BnSehVaultKeeper12createBinderEv","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BnSehVaultKeeper16getInterfaceHashEPNSt3__112basic_stringIcNS6_11char_traitsIcEENS6_9allocatorIcEEEE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BnSehVaultKeeper19getInterfaceVersionEPi","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BnSehVaultKeeperC2Ev","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BnSehVaultKeeperD0Ev","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BnSehVaultKeeperD1Ev","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BnSehVaultKeeperD2Ev","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper10initializeERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_SC_SC_SC_SC_SC_PNS4_9SehStatusE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper13isInitializedERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_Pb","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper14encryptMessageERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_SC_PSA_PNS4_9SehStatusE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper16generateHotpCodeERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_Pi","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper16getInterfaceHashEPNSt3__112basic_stringIcNS6_11char_traitsIcEENS6_9allocatorIcEEEE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper16readSensitiveBoxERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_iSC_PSA_Pi","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper17checkDataWritableERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_PNS4_9SehStatusE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper17verifyCertificateERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_SC_Pb","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper19getInterfaceVersionEPi","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper22migrateToSecureStorageERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_Pb","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper4readERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_NS4_14SehStorageTypeEPSA_Pi","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper5writeERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_NS4_14SehStorageTypeESC_SC_SC_SC_PSA_PNS4_9SehStatusE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeper7destroyERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_SC_SC_SC_PNS4_9SehStatusE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeperC1ERKN3ndk10SpAIBinderE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeperC2ERKN3ndk10SpAIBinderE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeperD0Ev","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeperD1Ev","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeperD2Ev","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault10initializeERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_SC_SC_SC_SC_SC_PNS4_9SehStatusE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault13isInitializedERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_Pb","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault14encryptMessageERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_SC_PSA_PNS4_9SehStatusE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault16generateHotpCodeERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_Pi","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault16getInterfaceHashEPNSt3__112basic_stringIcNS6_11char_traitsIcEENS6_9allocatorIcEEEE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault16readSensitiveBoxERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_iSC_PSA_Pi","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault17checkDataWritableERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_PNS4_9SehStatusE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault17verifyCertificateERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_SC_Pb","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault19getInterfaceVersionEPi","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault22migrateToSecureStorageERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_Pb","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault4readERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_NS4_14SehStorageTypeEPSA_Pi","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault5writeERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_NS4_14SehStorageTypeESC_SC_SC_SC_PSA_PNS4_9SehStatusE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault7destroyERKNSt3__16vectorIhNS6_9allocatorIhEEEESC_SC_SC_SC_PNS4_9SehStatusE","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault8asBinderEv","_ZN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefault8isRemoteEv","_ZTVN3ndk12BnCInterfaceIN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeperEEE","_ZTVN3ndk12BpCInterfaceIN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeperEEE","_ZTVN3ndk13SharedRefBaseE","_ZTVN4aidl6vendor7samsung8hardware8security11vaultkeeper15ISehVaultKeeperE","_ZTVN4aidl6vendor7samsung8hardware8security11vaultkeeper16BnSehVaultKeeperE","_ZTVN4aidl6vendor7samsung8hardware8security11vaultkeeper16BpSehVaultKeeperE","_ZTVN4aidl6vendor7samsung8hardware8security11vaultkeeper22ISehVaultKeeperDefaultE","_ZTVNSt3__120__shared_ptr_pointerIPN3ndk13SharedRefBaseENS_10shared_ptrIS2_E27__shared_ptr_default_deleteIS2_S2_EENS_9allocatorIS2_EEEE"],"service_strings":["vendor.samsung.hardware.security.vaultkeeper-V1-ndk.so","vendor.samsung.hardware.security.vaultkeeper.ISehVaultKeeper"]}}')
+
+          root,out=map(Path,sys.argv[1:]);out.mkdir(exist_ok=True)
+          r={'status':'SOURCE_ONLY','flashable':False,'runtime_verified':False,'target':'SM-M146B M146BXXSFDZI1 / R5.8.3 R2','current':CURRENT,'stock':{},'comparisons':{},'warnings':['Export matching does not establish ABI semantics, binder transport compatibility, TEE behavior or SELinux compatibility. No security policy changes.']}
+          def save(): (out/'vaultkeeper-audit.json').write_text(json.dumps(r,indent=2)+'\n')
+          save()
+          try:
+              for arch in ('lib64','lib'):
+                  candidates=[p for p in root.rglob('libvkmanager.so') if p.is_file() and not p.is_symlink() and p.parent.name==arch]
+                  if arch=='lib64' and len(candidates)!=1:raise RuntimeError('Expected unique stock 64-bit manager')
+                  if len(candidates)>1:raise RuntimeError('Ambiguous stock '+arch+' manager')
+                  if not candidates:continue
+                  folder=candidates[0].parent
+                  files=[p for p in folder.iterdir() if p.is_file() and not p.is_symlink() and (p.name in ('libvkmanager.so','libvkjni.so') or (p.name.startswith('vendor.samsung.hardware.security.vaultkeeper') and p.name.endswith('.so')))]
+                  for p in sorted(files):
+                      info=elf(p); key=arch+'/'+p.name;r['stock'][key]=info
+                      if arch=='lib64' and info['class']!='ELF64':raise RuntimeError('Unexpected ELF class '+key)
+                      dest=out/'stock-source'/arch/(p.name+'.bin');dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(p,dest)
+                      if hashlib.sha256(dest.read_bytes()).hexdigest()!=info['sha256']:raise RuntimeError('Copy mismatch')
+                      if arch=='lib64' and p.name in CURRENT:
+                          c=CURRENT[p.name];r['comparisons'][p.name]={'missing_current_exports':sorted(set(c['exports'])-set(info['exports'])),'added_stock_exports':sorted(set(info['exports'])-set(c['exports'])),'added_stock_dependencies':sorted(set(info['needed'])-set(c['needed'])),'removed_current_dependencies':sorted(set(c['needed'])-set(info['needed']))}
+                  if arch=='lib64':
+                      manager=r['stock']['lib64/libvkmanager.so']
+                      jni=r['stock'].get('lib64/libvkjni.so')
+                      if not jni:raise RuntimeError('Stock 64-bit JNI missing')
+                      r['stock_manager_has_hidl_dependency']=any('vaultkeeper@2.0' in x for x in manager['needed'])
+                      r['current_manager_has_aidl_dependency']=any('vaultkeeper-V1-ndk' in x for x in CURRENT['libvkmanager.so']['needed'])
+                      r['current_jni_manager_symbols_missing_in_stock']=sorted((set(CURRENT['libvkjni.so']['imports']) & set(CURRENT['libvkmanager.so']['exports']))-set(manager['exports']))
+                      r['stock_jni_manager_symbols_missing_in_stock']=sorted((set(jni['imports']) & set(CURRENT['libvkmanager.so']['exports']))-set(manager['exports']))
+              r['status']='STOCK_SOURCE_ACQUIRED_STATIC_COMPARISON_ONLY'
+          except Exception as e:
+              r['status']='BLOCKED';r['error']=str(e);raise
+          finally:save()
+          PY_AUDIT
+          python3 -m py_compile extract.py audit.py
+          engine/prebuilts/samloader/samloader download --model SM-M146B --region TUR --version M146BXXSFDZI1/M146BOJMFDZI1/M146BXXSFDZI1/M146BXXSFDZI1 -o firmware.zip
+          python3 extract.py firmware.zip stock_super.img.lz4
+          rm firmware.zip
+          lz4 -d stock_super.img.lz4 stock_super.img
+          rm stock_super.img.lz4
+          if [[ $(od -An -tx1 -N4 stock_super.img | tr -d ' \n') == 3aff26ed ]]; then
+            engine/prebuilts/android-tools/simg2img stock_super.img stock_super.raw
+            rm stock_super.img
+            mv stock_super.raw stock_super.img
+          fi
+          printf '%s  %s\n' 285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b stock_super.img | sha256sum -c -
+          engine/prebuilts/android-tools/lpdump stock_super.img > "$out/stock-lpdump.txt"
+          mkdir parts
+          # Use known working all-partition unpack invocation; do not guess partition suffix.
+          engine/prebuilts/android-tools/lpunpack stock_super.img parts
+          rm stock_super.img
+          mapfile -t systems < <(find parts -maxdepth 1 -type f -regextype posix-extended -regex '.*/system(_[ab])?\.img' -size +4096c)
+          [[ ${#systems[@]} == 1 ]] || { echo 'Unique system partition missing'; exit 1; }
+          part="${systems[0]}"
+          find parts -maxdepth 1 -type f ! -name "$(basename "$part")" -delete
+          mkdir tree
+          magic=$(od -An -tx1 -j1024 -N4 "$part" | tr -d ' \n')
+          if [[ "$magic" == e2e1f5e0 ]]; then
+            engine/prebuilts/erofs-utils/fsck.erofs --extract=tree "$part"
+          elif [[ $(od -An -tx1 -j1080 -N2 "$part" | tr -d ' \n') == 53ef ]]; then
+            debugfs -R 'rdump / tree' "$part"
+          else
+            echo 'Unknown stock system filesystem'; exit 1
+          fi
+          python3 audit.py tree "$out"
+      - name: Save small original-source audit only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUNA-R585-BT-STOCK-ABI-NOT-FLASHABLE
+          path: luna-r585-bt-stock/
+          retention-days: 1
+          if-no-files-found: warn
