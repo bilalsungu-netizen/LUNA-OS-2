@@ -1,0 +1,347 @@
+name: LUNA 6.1 Native R3 - compatibility gates
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      A14_URL: ${{ secrets.LUNA61_A14_URL }}
+      A15_URL: ${{ secrets.LUNA61_A15_URL }}
+      OTATOOLS_URL: ${{ secrets.LUNA61_OTATOOLS_URL }}
+      OTATOOLS_SHA: ${{ vars.LUNA61_OTATOOLS_SHA256 }}
+    steps:
+      - name: Prepare tools
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo apt-get update -qq
+          sudo apt-get install -y kmod erofs-utils secilc binutils
+          mkdir -p report work
+          df -h .
+          python3 -m venv .venv
+          .venv/bin/pip install lz4
+          df -h .
+      - name: Collect both verified stock firmware inputs locally
+        run: |
+          set -euo pipefail
+          mkdir -p report snapshots
+          cat > /tmp/luna61-download.sh <<'DOWNLOAD'
+          set -euo pipefail
+          if [ "$ID" = a14 ]; then url="$A14_URL"; else url="$A15_URL"; fi
+          if [ -n "$url" ]; then
+            curl --fail --silent --show-error --location --retry 3 --output work/firmware.zip "$url"
+          else
+            .venv/bin/pip install 'git+https://github.com/Azkali/samloader.git'
+            version="$PDA/$CSC/$PDA/$PDA"
+            .venv/bin/samloader -m SM-M146B -r TUR download -v "$version" -O work
+            mapfile -t files < <(find work -maxdepth 1 -type f \( -name '*.enc2' -o -name '*.enc4' \))
+            test "${#files[@]}" -eq 1
+            enc="${files[0]}"
+            .venv/bin/samloader -m SM-M146B -r TUR decrypt -v "$version" -V "${enc: -1}" -i "$enc" -o work/firmware.zip
+            rm "$enc"
+          fi
+          .venv/bin/python -m zipfile -l work/firmware.zip > report/archive-list.txt
+          DOWNLOAD
+          cat > /tmp/luna61-audit.sh <<'AUDIT'
+          set -euo pipefail
+          sudo --preserve-env=ID,PDA,CSC,EXPECTED_SHA .venv/bin/python - <<'PY'
+          import os, pathlib, hashlib, struct, json, zipfile, tarfile, shutil, subprocess, re, xml.etree.ElementTree as ET, gzip, stat
+          import lz4.frame
+          S=pathlib.Path('snapshots')/os.environ['ID']; S.mkdir(parents=True,exist_ok=True)
+          P=pathlib.Path; W=P('work'); R=P('report'); M=W/'mnt'; M.mkdir(exist_ok=True)
+          ID=os.environ['ID']; PDA=os.environ['PDA']; CSC=os.environ['CSC']; EXPECT=os.environ['EXPECTED_SHA']
+          B=1024*1024
+
+          def digest(p):
+              h=hashlib.sha256()
+              with open(p,'rb') as f:
+                  while b:=f.read(B): h.update(b)
+              return h.hexdigest()
+          def exact(f,n):
+              b=f.read(n)
+              if len(b)!=n: raise ValueError('truncated image')
+              return b
+          def copy_n(f,o,n):
+              while n:
+                  b=exact(f,min(n,B)); o.write(b); n-=len(b)
+          def unsparse(f,o):
+              head=exact(f,28)
+              if head[:4]!=b'\x3a\xff\x26\xed':
+                  o.write(head); shutil.copyfileobj(f,o,B); return
+              _,major,minor,fh,ch,bs,blocks,chunks,crc=struct.unpack('<I4H4I',head)
+              if major!=1 or fh<28 or ch<12 or not 0<bs<=B or blocks*bs>24*1024**3: raise ValueError('invalid sparse header')
+              exact(f,fh-28); count=0
+              for _ in range(chunks):
+                  typ,_,nb,total=struct.unpack_from('<HHII',exact(f,ch)); n=nb*bs
+                  count+=nb
+                  if count>blocks: raise ValueError('sparse overflow')
+                  if typ==0xcac1 and total==ch+n: copy_n(f,o,n)
+                  elif typ==0xcac2 and total==ch+4:
+                      fill=exact(f,4)
+                      if fill==bytes(4): o.seek(n,1)
+                      else:
+                          if n%4: raise ValueError('unaligned fill')
+                          while n:
+                              size=min(n,B); o.write(fill*(size//4)); n-=size
+                  elif typ==0xcac3 and total==ch: o.seek(n,1)
+                  elif typ==0xcac4 and total==ch+4 and nb==0: exact(f,4)
+                  else: raise ValueError('invalid sparse chunk')
+              if count!=blocks: raise ValueError('sparse length mismatch')
+              o.truncate(blocks*bs)
+
+          def metadata(f):
+              f.seek(4096); geo=exact(f,52)
+              if struct.unpack_from('<I',geo)[0]!=0x616c4467: raise ValueError('geometry magic')
+              f.seek(12288); base=exact(f,128)
+              if struct.unpack_from('<I',base)[0]!=0x414c5030: raise ValueError('LP magic')
+              hs=struct.unpack_from('<I',base,8)[0]; ts=struct.unpack_from('<I',base,44)[0]
+              if not 128<=hs<=4096 or ts>1024*1024: raise ValueError('LP size')
+              f.seek(12288); h=bytearray(exact(f,hs)); t=exact(f,ts)
+              expected=bytes(h[12:44]); h[12:44]=bytes(32)
+              if hashlib.sha256(h).digest()!=expected or hashlib.sha256(t).digest()!=h[48:80]: raise ValueError('LP checksum')
+              po,pn,ps=struct.unpack_from('<III',h,80); eo,en,es=struct.unpack_from('<III',h,92)
+              do,dn,ds=struct.unpack_from('<III',h,116)
+              if dn!=1 or ps<52 or es<24 or po+pn*ps>ts or eo+en*es>ts: raise ValueError('unsupported LP layout')
+              out={}
+              for i in range(pn):
+                  pos=po+i*ps; name=t[pos:pos+36].split(b'\0')[0].decode(); _,start,count,_=struct.unpack_from('<IIII',t,pos+36)
+                  if not re.fullmatch(r'[a-zA-Z0-9_]+',name) or name in out or start+count>en: raise ValueError('invalid partition')
+                  out[name]=[struct.unpack_from('<QIQI',t,eo+j*es) for j in range(start,start+count)]
+              return out
+
+          def avb(p):
+              with p.open('rb') as f: h=f.read(256)
+              if h[:4]!=b'AVB0' or len(h)<256: return {'status':'unrecognized'}
+              return {'required_libavb':list(struct.unpack_from('>II',h,4)), 'algorithm':struct.unpack_from('>I',h,28)[0], 'rollback_index':struct.unpack_from('>Q',h,112)[0], 'flags':struct.unpack_from('>I',h,120)[0], 'rollback_location':struct.unpack_from('>I',h,124)[0]}
+          def boot(p):
+              with p.open('rb') as f:
+                  h=f.read(4096); result={'magic':h[:8].decode('ascii','replace')}
+                  if h[:8]==b'ANDROID!' and len(h)>=44:
+                      version=struct.unpack_from('<I',h,40)[0]; size=struct.unpack_from('<I',h,8)[0]; result.update(header_version=version,kernel_bytes=size)
+                      page=4096 if version in (3,4) else struct.unpack_from('<I',h,36)[0]
+                      if size and size<128*B and 512<=page<=65536:
+                          f.seek(page); k=exact(f,size); result['kernel_sha256']=hashlib.sha256(k).hexdigest(); result['compression']='raw_or_unknown'
+                          try:
+                              if k.startswith(b'\x1f\x8b'): k=gzip.decompress(k); result['compression']='gzip'
+                              elif k.startswith(b'\x04\x22\x4d\x18'): k=lz4.frame.decompress(k); result['compression']='lz4_frame'
+                          except Exception as e: result['decompression_error']=str(e)
+                          match=re.search(rb'Linux version [0-9]+\.[0-9]+\.[0-9]+[^\x00\r\n]{0,220}',k)
+                          start=k.find(b'IKCFG_ST'); end=k.find(b'IKCFG_ED',start+8) if start>=0 else -1
+                          if start>=0 and end>start:
+                              try: (S/'kernel.config').write_bytes(gzip.decompress(k[start+8:end]))
+                              except Exception as e: result['config_error']=str(e)
+                          result['kernel_banner']=match.group().decode('ascii','replace') if match else None
+                  elif h[:8]==b'VNDRBOOT': result['header_version']=struct.unpack_from('<I',h,8)[0]
+                  return result
+
+          result={'status':'ANALYSIS_ONLY','flashable':False,'pda':PDA,'firmware_sha256':digest(W/'firmware.zip'),'boot':{},'avb':{},'partitions':{},'errors':[]}
+          if result['firmware_sha256']!=EXPECT: raise RuntimeError('R1 firmware SHA-256 mismatch')
+          try:
+              with zipfile.ZipFile(W/'firmware.zip') as z:
+                  ap=[i for i in z.infolist() if P(i.filename).name.startswith('AP_') and i.filename.endswith(('.tar.md5','.tar')) and PDA in i.filename]
+                  if len(ap)!=1: raise ValueError('AP mismatch')
+                  with z.open(ap[0]) as src, tarfile.open(fileobj=src,mode='r|*') as t:
+                      for m in t:
+                          if not m.isfile(): continue
+                          name=P(m.name).name; plain=name.removesuffix('.lz4')
+                          if plain not in ('super.img','boot.img','init_boot.img','vendor_boot.img','dtbo.img','vbmeta.img','vbmeta_system.img'): continue
+                          out=W/plain
+                          if out.exists(): raise ValueError('duplicate AP member')
+                          f=t.extractfile(m); stream=lz4.frame.open(f,'rb') if name.endswith('.lz4') else f
+                          with out.open('wb') as o:
+                              if plain=='super.img': unsparse(stream,o)
+                              else: shutil.copyfileobj(stream,o,B)
+              (W/'firmware.zip').unlink()
+              for name in ('boot.img','init_boot.img','vendor_boot.img','dtbo.img','vbmeta.img','vbmeta_system.img'):
+                  p=W/name
+                  if not p.exists(): result['errors'].append('missing '+name); continue
+                  info={'sha256':digest(p),'bytes':p.stat().st_size}
+                  if name.startswith('vbmeta'): result['avb'][name]=info|avb(p)
+                  else: result['boot'][name]=info|(boot(p) if name in ('boot.img','init_boot.img','vendor_boot.img') else {})
+              with (W/'super.img').open('rb') as f:
+                  parts=metadata(f); super_size=(W/'super.img').stat().st_size
+                  for name,exts in parts.items():
+                      p=W/'part.img'; size=sum(e[0]*512 for e in exts)
+                      if not size: result['partitions'][name]={'bytes':0}; continue
+                      with p.open('wb') as o:
+                          for sectors,typ,start,source in exts:
+                              n=sectors*512
+                              if typ==0 and source==0 and (start+sectors)*512<=super_size:
+                                  f.seek(start*512); copy_n(f,o,n)
+                              elif typ==1: o.seek(n,1)
+                              else: raise ValueError('unsupported LP extent')
+                          o.truncate(size)
+                      item={'bytes':size,'sha256':digest(p),'files':{},'properties':{},'vintf':{},'modules':{}}
+                      result['partitions'][name]=item
+                      with p.open('rb') as q:
+                          q.seek(1024); h=q.read(64)
+                      fs='erofs' if h[:4]==b'\xe2\xe1\xf5\xe0' else 'ext4' if h[56:58]==b'\x53\xef' else None
+                      item['filesystem']=fs
+                      if not fs: result['errors'].append(name+': unknown filesystem'); p.unlink(); continue
+                      opts='loop,ro,nosuid,nodev,noexec'+(',noload' if fs=='ext4' else '')
+                      try:
+                          subprocess.run(['sudo','mount','-t',fs,'-o',opts,str(p),str(M)],check=True)
+                          try:
+                              for root,dirs,files in os.walk(M,followlinks=False):
+                                  for fn in files:
+                                      q=P(root)/fn; rel=q.relative_to(M).as_posix(); low=rel.lower()
+                                      if q.is_symlink() or not stat.S_ISREG(q.stat().st_mode): continue
+                                      selected=fn in ('build.prop','prop.default') or '/vintf/' in '/'+low or '/selinux/' in '/'+low or '/lib/modules/' in '/'+low or '/etc/init/' in '/'+low or '/lib/hw/' in '/'+low or '/lib64/hw/' in '/'+low or '/bin/hw/' in '/'+low or any(x in low for x in ('ssrm','thermal','bluetooth','nfc','lights','display','powerhint','ril','ims'))
+                                      # Retain only local metadata inputs (never uploaded as artifacts).
+                                      if ('/vintf/' in '/'+low or '/selinux/' in '/'+low or fn in ('build.prop','prop.default')):
+                                          if q.stat().st_size <= 32*1024*1024:
+                                              dst=S/name/rel; dst.parent.mkdir(parents=True,exist_ok=True); shutil.copyfile(q,dst)
+                                      if re.search(r'\.ko(?:\.(?:gz|xz|zst))?$',fn):
+                                          modinfo=subprocess.run(['modinfo','-F','vermagic',str(q)],capture_output=True,text=True)
+                                          versions=subprocess.run(['modprobe','--show-modversions',str(q)],capture_output=True,text=True)
+                                          dst=S/'module-reports'/name/(rel+'.json'); dst.parent.mkdir(parents=True,exist_ok=True)
+                                          dst.write_text(json.dumps({'vermagic':modinfo.stdout.strip(),'vermagic_rc':modinfo.returncode,'modversions':versions.stdout,'modversions_rc':versions.returncode,'stderr':versions.stderr}))
+                                      if not selected: continue
+                                      item['files'][rel]={'bytes':q.stat().st_size,'sha256':digest(q)}
+                                      if fn in ('build.prop','prop.default'):
+                                          item['properties'][rel]={k:v for line in q.read_text(errors='replace').splitlines() if '=' in line and not line.startswith('#') for k,v in [line.split('=',1)] if k.startswith(('ro.build.','ro.vendor.','ro.product.','ro.vndk.','ro.board.','ro.bootimage.'))}
+                                      if '/vintf/' in '/'+low and fn.endswith('.xml'):
+                                          try:
+                                              xml=ET.parse(q).getroot(); item['vintf'][rel]={'root':xml.tag,'attributes':xml.attrib,'hals':[{'name':h.findtext('name'),'versions':[v.text for v in h.findall('version')],'fqnames':[v.text for v in h.findall('fqname')],'interfaces':[{'name':i.findtext('name'),'instances':[v.text for v in i.findall('instance')]} for i in h.findall('interface')]} for h in xml.findall('hal')]}
+                                          except ET.ParseError as e: result['errors'].append(rel+': '+str(e))
+                                      if re.search(r'\.ko(?:\.(?:gz|xz|zst))?$',fn):
+                                          proc=subprocess.run(['modinfo','-F','vermagic',str(q)],capture_output=True,text=True); item['modules'][rel]={'vermagic':proc.stdout.strip() if proc.returncode==0 else None}
+                          finally: subprocess.run(['sudo','umount',str(M)],check=True)
+                      except subprocess.CalledProcessError as e: result['errors'].append(name+': mount or unmount failed '+str(e)); raise
+                      finally: p.unlink(missing_ok=True)
+          finally:
+              (R/'deep-audit.json').write_text(json.dumps(result,indent=2))
+          if result['errors']: raise RuntimeError('Incomplete audit; inspect errors')
+          PY
+          AUDIT
+          for ID in a14 a15; do
+            export ID
+            if [ "$ID" = a14 ]; then
+              export PDA=M146BXXS8CYB1 CSC=M146BOJM8CYB1 EXPECTED_SHA=02407aeb7a26005e9e49c250aaa8117be85594b8437a654580b39cfd77ee87e4
+            else
+              export PDA=M146BXXSFDZI1 CSC=M146BOJMFDZI1 EXPECTED_SHA=805388c8f5da732cf18a3c77d1ce800be0f8a54af0d05ec845407078d21e9d00
+            fi
+            mkdir -p work report
+            bash /tmp/luna61-download.sh
+            bash /tmp/luna61-audit.sh
+            mkdir -p "report/$ID"
+            mv report/archive-list.txt report/deep-audit.json "report/$ID/"
+            sudo chown -R "$(id -u):$(id -g)" snapshots report
+            sudo rm -rf work
+            df -h .
+          done
+      - name: Compatibility gates with stock controls
+        run: |
+          set -euo pipefail
+          mkdir -p report/gates
+          # An externally supplied host tool is optional, but must be pinned by SHA-256.
+          if [ -n "$OTATOOLS_URL" ] && [[ "$OTATOOLS_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            if curl --fail --silent --show-error --location --retry 2 --output /tmp/luna-otatools.zip "$OTATOOLS_URL" && printf '%s  %s\n' "$OTATOOLS_SHA" /tmp/luna-otatools.zip | sha256sum -c -; then
+              mkdir -p "$PWD/otatools"
+              unzip -q /tmp/luna-otatools.zip -d "$PWD/otatools"
+              if [ -f "$PWD/otatools/bin/checkvintf" ]; then
+                chmod +x "$PWD/otatools/bin/checkvintf"
+                export PATH="$PWD/otatools/bin:$PATH"
+                export LD_LIBRARY_PATH="$PWD/otatools/lib64:$PWD/otatools/lib:${LD_LIBRARY_PATH:-}"
+              fi
+            else
+              echo 'OTATOOLS download or integrity verification failed; VINTF may be blocked.'
+            fi
+          fi
+          python3 - <<'PY'
+          import pathlib as P, json, shutil, subprocess, re, hashlib, os, struct
+          base=P.Path('snapshots').resolve(); out=P.Path('report/gates').resolve(); out.mkdir(exist_ok=True)
+          report={'flashable':False,'status':'STATIC_TESTS_ONLY','cases':{},'limitations':['No device boot test','No kernel export CRC reference (vmlinux or Module.symvers)','Vendor_boot ramdisk modules not enumerated','APEX VINTF fragments and device runtime SKU not guaranteed present','No AVB signature or bootloader acceptance validation','No functional hardware tests']}
+          def root(s,p):
+              q=base/s/p
+              if p=='system' and (q/'system').is_dir(): return q/'system'
+              if p=='system_ext':
+                  for x in (base/s/'system'/'system'/'system_ext',base/s/'system'/'system_ext',q):
+                      if (x/'etc').is_dir(): return x
+              return q
+
+          def run(name,cmd):
+              try:
+                  r=subprocess.run([str(x) for x in cmd],capture_output=True,text=True,timeout=240,errors='replace')
+                  log=r.stdout+'\n'+r.stderr
+                  (out/(name+'.log')).write_text(log)
+                  return {'status':'PASS' if r.returncode==0 else 'FAIL','rc':r.returncode,'log':name+'.log','command':[str(x) for x in cmd]}
+              except (OSError,subprocess.TimeoutExpired) as e:
+                  (out/(name+'.log')).write_text(str(e))
+                  return {'status':'BLOCKED','reason':str(e),'log':name+'.log'}
+
+          def policy(label,system,hardware):
+              r={p:root(system if p in ('system','system_ext','product') else hardware,p)/'etc'/'selinux' for p in ('system','system_ext','product','vendor','odm')}
+              v=r['vendor']/'plat_sepolicy_vers.txt'
+              if not v.is_file(): return {'status':'BLOCKED','reason':'vendor mapping version missing'}
+              vers=v.read_text().strip()
+              if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?',vers): return {'status':'BLOCKED','reason':'invalid mapping version'}
+              required=[r['system']/'plat_sepolicy.cil',r['system']/'mapping'/f'{vers}.cil',r['vendor']/'plat_pub_versioned.cil',r['vendor']/'vendor_sepolicy.cil']
+              missing=[str(x) for x in required if not x.is_file()]
+              if missing: return {'status':'BLOCKED','missing':missing,'mapping_version':vers}
+              files=required[:2]
+              for p,fn in [('system','plat'),('system_ext','system_ext'),('product','product')]:
+                  if p!='system':
+                      pol=r[p]/(fn+'_sepolicy.cil'); mapping=r[p]/'mapping'/f'{vers}.cil'
+                      if pol.is_file():
+                          files.append(pol)
+                          if mapping.is_file(): files.append(mapping)
+                  compat=r[p]/'mapping'/f'{vers}.compat.cil'
+                  if compat.is_file(): files.append(compat)
+              files+=required[2:]
+              odm=r['odm']/'odm_sepolicy.cil'
+              if odm.is_file(): files.append(odm)
+              # Derive policy binary version from stock precompiled policy where available.
+              pv=30; pv_source='AOSP default assumption; check stock controls'
+              for p in ('odm','vendor'):
+                  f=r[p]/'precompiled_sepolicy'
+                  if f.is_file():
+                      h=f.read_bytes()[:128]
+                      if len(h)>=12 and struct.unpack_from('<I',h)[0]==0xf97cff8c:
+                          n=struct.unpack_from('<I',h,4)[0]
+                          if 8+n+4<=len(h): pv=struct.unpack_from('<I',h,8+n)[0]; pv_source=p+'/precompiled_sepolicy'; break
+              # Keep neverallow checks active; no policy is patched or installed.
+              target=P.Path('/tmp')/('luna-'+label+'.policy')
+              result=run(label+'-secilc',['secilc','-m','-M','true','-G','-c',str(pv),'-o',target,'-f','/dev/null',*files])
+              target.unlink(missing_ok=True)
+              result.update(mapping_version=vers,policy_version=pv,policy_version_source=pv_source,neverallow_enabled=True,inputs=[str(f.relative_to(base)) for f in files])
+              return result
+
+          def vintf(label,system,hardware):
+              tool=shutil.which('checkvintf')
+              if not tool: return {'status':'BLOCKED','reason':'checkvintf missing; configure LUNA61_OTATOOLS_URL secret and LUNA61_OTATOOLS_SHA256 repository variable'}
+              cmd=[tool,'--check-compat','--property','ro.product.first_api_level=33']
+              for p in ('system','system_ext','product','vendor','odm'):
+                  q=root(system if p in ('system','system_ext','product') else hardware,p)
+                  q.mkdir(parents=True,exist_ok=True)
+                  cmd+=['--dirmap',f'/{p}:{q}']
+              # Missing APEX or runtime-only inputs can invalidate static stock controls.
+              res=run(label+'-vintf',cmd); res['scope']='static partition metadata only; no kernel or APEX runtime inputs'; return res
+          for label,system,hardware in [('stock_a14','a14','a14'),('stock_a15','a15','a15'),('candidate_a14_system_a15_hardware','a14','a15')]:
+              report['cases'][label]={'selinux':policy(label,system,hardware),'vintf':vintf(label,system,hardware)}
+          # Compare requirements from matching module paths, not kernel exported CRCs.
+          mods={}
+          for s in ('a14','a15'):
+              d=base/s/'module-reports'; mods[s]={str(p.relative_to(d)):json.loads(p.read_text()) for p in d.rglob('*.json')}
+              cfg=base/s/'kernel.config'
+              if cfg.is_file():
+                  text=cfg.read_text(errors='replace'); report.setdefault('kernel_config',{})[s]={k:next((l for l in text.splitlines() if l.startswith(k+'=') or l=='# '+k+' is not set'),None) for k in ('CONFIG_MODVERSIONS','CONFIG_MODULE_SIG','CONFIG_MODULE_SIG_FORCE','CONFIG_IKCONFIG','CONFIG_EROFS_FS','CONFIG_SECURITY_SELINUX')}
+          report['modules']={'status':'PARTIAL_ONLY','counts':{s:len(v) for s,v in mods.items()},'only_a14':sorted(mods['a14'].keys()-mods['a15'].keys()),'only_a15':sorted(mods['a15'].keys()-mods['a14'].keys()),'common':{k:{'a14':mods['a14'][k],'a15':mods['a15'][k],'same_requirements':mods['a14'][k]['modversions_rc']==0 and mods['a15'][k]['modversions_rc']==0 and bool(mods['a14'][k]['modversions'].strip()) and set(mods['a14'][k]['modversions'].splitlines())==set(mods['a15'][k]['modversions'].splitlines())} for k in sorted(mods['a14'].keys()&mods['a15'].keys())}}
+          for gate in ('selinux','vintf'):
+              controls=[report['cases'][s][gate]['status'] for s in ('stock_a14','stock_a15')]
+              candidate=report['cases']['candidate_a14_system_a15_hardware'][gate]['status']
+              report.setdefault('interpretation',{})[gate]='STATIC_PASS' if controls==['PASS','PASS'] and candidate=='PASS' else 'CANDIDATE_FAIL' if controls==['PASS','PASS'] and candidate=='FAIL' else 'INCONCLUSIVE'
+          report['decision']='NO_FLASH_AUTHORIZATION; review static gate outcomes and unresolved ABI/AVB before building'
+          (out/'R3-summary.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps({'interpretation':report['interpretation'],'module_counts':report['modules']['counts'],'decision':report['decision']},indent=2))
+          PY
+      - name: Upload diagnostics only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUNA61-R3-COMPATIBILITY-NOT-FLASHABLE
+          path: report/
+          retention-days: 5
