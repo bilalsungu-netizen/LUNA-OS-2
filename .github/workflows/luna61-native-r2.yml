@@ -1,0 +1,249 @@
+name: LUNA 6.1 Native R2 - deep audit
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: a14
+            pda: M146BXXS8CYB1
+            csc: M146BOJM8CYB1
+            sha: 02407aeb7a26005e9e49c250aaa8117be85594b8437a654580b39cfd77ee87e4
+          - id: a15
+            pda: M146BXXSFDZI1
+            csc: M146BOJMFDZI1
+            sha: 805388c8f5da732cf18a3c77d1ce800be0f8a54af0d05ec845407078d21e9d00
+    env:
+      PDA: ${{ matrix.pda }}
+      CSC: ${{ matrix.csc }}
+      ID: ${{ matrix.id }}
+      EXPECTED_SHA: ${{ matrix.sha }}
+      A14_URL: ${{ secrets.LUNA61_A14_URL }}
+      A15_URL: ${{ secrets.LUNA61_A15_URL }}
+    steps:
+      - name: Prepare tools
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo apt-get update -qq
+          sudo apt-get install -y kmod erofs-utils
+          mkdir -p report work
+          df -h .
+          python3 -m venv .venv
+          .venv/bin/pip install lz4
+          df -h .
+      - name: Download exact firmware
+        run: |
+          set -euo pipefail
+          if [ "$ID" = a14 ]; then url="$A14_URL"; else url="$A15_URL"; fi
+          if [ -n "$url" ]; then
+            curl --fail --silent --show-error --location --retry 3 --output work/firmware.zip "$url"
+          else
+            .venv/bin/pip install 'git+https://github.com/Azkali/samloader.git'
+            version="$PDA/$CSC/$PDA/$PDA"
+            .venv/bin/samloader -m SM-M146B -r TUR download -v "$version" -O work
+            mapfile -t files < <(find work -maxdepth 1 -type f \( -name '*.enc2' -o -name '*.enc4' \))
+            test "${#files[@]}" -eq 1
+            enc="${files[0]}"
+            .venv/bin/samloader -m SM-M146B -r TUR decrypt -v "$version" -V "${enc: -1}" -i "$enc" -o work/firmware.zip
+            rm "$enc"
+          fi
+          .venv/bin/python -m zipfile -l work/firmware.zip > report/archive-list.txt
+      - name: Read-only partition and boot analysis
+        run: |
+          set -euo pipefail
+          sudo --preserve-env=ID,PDA,CSC,EXPECTED_SHA .venv/bin/python - <<'PY'
+          import os, pathlib, hashlib, struct, json, zipfile, tarfile, shutil, subprocess, re, xml.etree.ElementTree as ET, gzip, stat
+          import lz4.frame
+          P=pathlib.Path; W=P('work'); R=P('report'); M=W/'mnt'; M.mkdir(exist_ok=True)
+          ID=os.environ['ID']; PDA=os.environ['PDA']; CSC=os.environ['CSC']; EXPECT=os.environ['EXPECTED_SHA']
+          B=1024*1024
+          
+          def digest(p):
+              h=hashlib.sha256()
+              with open(p,'rb') as f:
+                  while b:=f.read(B): h.update(b)
+              return h.hexdigest()
+          def exact(f,n):
+              b=f.read(n)
+              if len(b)!=n: raise ValueError('truncated image')
+              return b
+          def copy_n(f,o,n):
+              while n:
+                  b=exact(f,min(n,B)); o.write(b); n-=len(b)
+          def unsparse(f,o):
+              head=exact(f,28)
+              if head[:4]!=b'\x3a\xff\x26\xed':
+                  o.write(head); shutil.copyfileobj(f,o,B); return
+              _,major,minor,fh,ch,bs,blocks,chunks,crc=struct.unpack('<I4H4I',head)
+              if major!=1 or fh<28 or ch<12 or not 0<bs<=B or blocks*bs>24*1024**3: raise ValueError('invalid sparse header')
+              exact(f,fh-28); count=0
+              for _ in range(chunks):
+                  typ,_,nb,total=struct.unpack_from('<HHII',exact(f,ch)); n=nb*bs
+                  count+=nb
+                  if count>blocks: raise ValueError('sparse overflow')
+                  if typ==0xcac1 and total==ch+n: copy_n(f,o,n)
+                  elif typ==0xcac2 and total==ch+4:
+                      fill=exact(f,4)
+                      if fill==bytes(4): o.seek(n,1)
+                      else:
+                          if n%4: raise ValueError('unaligned fill')
+                          while n:
+                              size=min(n,B); o.write(fill*(size//4)); n-=size
+                  elif typ==0xcac3 and total==ch: o.seek(n,1)
+                  elif typ==0xcac4 and total==ch+4 and nb==0: exact(f,4)
+                  else: raise ValueError('invalid sparse chunk')
+              if count!=blocks: raise ValueError('sparse length mismatch')
+              o.truncate(blocks*bs)
+          
+          def metadata(f):
+              f.seek(4096); geo=exact(f,52)
+              if struct.unpack_from('<I',geo)[0]!=0x616c4467: raise ValueError('geometry magic')
+              f.seek(12288); base=exact(f,128)
+              if struct.unpack_from('<I',base)[0]!=0x414c5030: raise ValueError('LP magic')
+              hs=struct.unpack_from('<I',base,8)[0]; ts=struct.unpack_from('<I',base,44)[0]
+              if not 128<=hs<=4096 or ts>1024*1024: raise ValueError('LP size')
+              f.seek(12288); h=bytearray(exact(f,hs)); t=exact(f,ts)
+              expected=bytes(h[12:44]); h[12:44]=bytes(32)
+              if hashlib.sha256(h).digest()!=expected or hashlib.sha256(t).digest()!=h[48:80]: raise ValueError('LP checksum')
+              po,pn,ps=struct.unpack_from('<III',h,80); eo,en,es=struct.unpack_from('<III',h,92)
+              do,dn,ds=struct.unpack_from('<III',h,116)
+              if dn!=1 or ps<52 or es<24 or po+pn*ps>ts or eo+en*es>ts: raise ValueError('unsupported LP layout')
+              out={}
+              for i in range(pn):
+                  pos=po+i*ps; name=t[pos:pos+36].split(b'\0')[0].decode(); _,start,count,_=struct.unpack_from('<IIII',t,pos+36)
+                  if not re.fullmatch(r'[a-zA-Z0-9_]+',name) or name in out or start+count>en: raise ValueError('invalid partition')
+                  out[name]=[struct.unpack_from('<QIQI',t,eo+j*es) for j in range(start,start+count)]
+              return out
+          
+          def avb(p):
+              with p.open('rb') as f: h=f.read(256)
+              if h[:4]!=b'AVB0' or len(h)<256: return {'status':'unrecognized'}
+              return {'required_libavb':list(struct.unpack_from('>II',h,4)), 'algorithm':struct.unpack_from('>I',h,28)[0], 'rollback_index':struct.unpack_from('>Q',h,112)[0], 'flags':struct.unpack_from('>I',h,120)[0], 'rollback_location':struct.unpack_from('>I',h,124)[0]}
+          def boot(p):
+              with p.open('rb') as f:
+                  h=f.read(4096); result={'magic':h[:8].decode('ascii','replace')}
+                  if h[:8]==b'ANDROID!' and len(h)>=44:
+                      version=struct.unpack_from('<I',h,40)[0]; size=struct.unpack_from('<I',h,8)[0]; result.update(header_version=version,kernel_bytes=size)
+                      page=4096 if version in (3,4) else struct.unpack_from('<I',h,36)[0]
+                      if size and size<128*B and 512<=page<=65536:
+                          f.seek(page); k=exact(f,size); result['kernel_sha256']=hashlib.sha256(k).hexdigest(); result['compression']='raw_or_unknown'
+                          try:
+                              if k.startswith(b'\x1f\x8b'): k=gzip.decompress(k); result['compression']='gzip'
+                              elif k.startswith(b'\x04\x22\x4d\x18'): k=lz4.frame.decompress(k); result['compression']='lz4_frame'
+                          except Exception as e: result['decompression_error']=str(e)
+                          match=re.search(rb'Linux version [^\x00\r\n]{1,250}',k)
+                          result['kernel_banner']=match.group().decode('ascii','replace') if match else None
+                  elif h[:8]==b'VNDRBOOT': result['header_version']=struct.unpack_from('<I',h,8)[0]
+                  return result
+          
+          result={'status':'ANALYSIS_ONLY','flashable':False,'pda':PDA,'firmware_sha256':digest(W/'firmware.zip'),'boot':{},'avb':{},'partitions':{},'errors':[]}
+          if result['firmware_sha256']!=EXPECT: raise RuntimeError('R1 firmware SHA-256 mismatch')
+          try:
+              with zipfile.ZipFile(W/'firmware.zip') as z:
+                  ap=[i for i in z.infolist() if P(i.filename).name.startswith('AP_') and i.filename.endswith(('.tar.md5','.tar')) and PDA in i.filename]
+                  if len(ap)!=1: raise ValueError('AP mismatch')
+                  with z.open(ap[0]) as src, tarfile.open(fileobj=src,mode='r|*') as t:
+                      for m in t:
+                          if not m.isfile(): continue
+                          name=P(m.name).name; plain=name.removesuffix('.lz4')
+                          if plain not in ('super.img','boot.img','init_boot.img','vendor_boot.img','dtbo.img','vbmeta.img','vbmeta_system.img'): continue
+                          out=W/plain
+                          if out.exists(): raise ValueError('duplicate AP member')
+                          f=t.extractfile(m); stream=lz4.frame.open(f,'rb') if name.endswith('.lz4') else f
+                          with out.open('wb') as o:
+                              if plain=='super.img': unsparse(stream,o)
+                              else: shutil.copyfileobj(stream,o,B)
+              (W/'firmware.zip').unlink()
+              for name in ('boot.img','init_boot.img','vendor_boot.img','dtbo.img','vbmeta.img','vbmeta_system.img'):
+                  p=W/name
+                  if not p.exists(): result['errors'].append('missing '+name); continue
+                  info={'sha256':digest(p),'bytes':p.stat().st_size}
+                  if name.startswith('vbmeta'): result['avb'][name]=info|avb(p)
+                  else: result['boot'][name]=info|(boot(p) if name in ('boot.img','init_boot.img','vendor_boot.img') else {})
+              with (W/'super.img').open('rb') as f:
+                  parts=metadata(f); super_size=(W/'super.img').stat().st_size
+                  for name,exts in parts.items():
+                      p=W/'part.img'; size=sum(e[0]*512 for e in exts)
+                      if not size: result['partitions'][name]={'bytes':0}; continue
+                      with p.open('wb') as o:
+                          for sectors,typ,start,source in exts:
+                              n=sectors*512
+                              if typ==0 and source==0 and (start+sectors)*512<=super_size:
+                                  f.seek(start*512); copy_n(f,o,n)
+                              elif typ==1: o.seek(n,1)
+                              else: raise ValueError('unsupported LP extent')
+                          o.truncate(size)
+                      item={'bytes':size,'sha256':digest(p),'files':{},'properties':{},'vintf':{},'modules':{}}
+                      result['partitions'][name]=item
+                      with p.open('rb') as q:
+                          q.seek(1024); h=q.read(64)
+                      fs='erofs' if h[:4]==b'\xe2\xe1\xf5\xe0' else 'ext4' if h[56:58]==b'\x53\xef' else None
+                      item['filesystem']=fs
+                      if not fs: result['errors'].append(name+': unknown filesystem'); p.unlink(); continue
+                      opts='loop,ro,nosuid,nodev,noexec'+(',noload' if fs=='ext4' else '')
+                      try:
+                          subprocess.run(['sudo','mount','-t',fs,'-o',opts,str(p),str(M)],check=True)
+                          try:
+                              for root,dirs,files in os.walk(M,followlinks=False):
+                                  for fn in files:
+                                      q=P(root)/fn; rel=q.relative_to(M).as_posix(); low=rel.lower()
+                                      if q.is_symlink() or not stat.S_ISREG(q.stat().st_mode): continue
+                                      selected=fn in ('build.prop','prop.default') or '/vintf/' in '/'+low or '/selinux/' in '/'+low or '/lib/modules/' in '/'+low or '/etc/init/' in '/'+low or '/lib/hw/' in '/'+low or '/lib64/hw/' in '/'+low or '/bin/hw/' in '/'+low or any(x in low for x in ('ssrm','thermal','bluetooth','nfc','lights','display','powerhint','ril','ims'))
+                                      if not selected: continue
+                                      item['files'][rel]={'bytes':q.stat().st_size,'sha256':digest(q)}
+                                      if fn in ('build.prop','prop.default'):
+                                          item['properties'][rel]={k:v for line in q.read_text(errors='replace').splitlines() if '=' in line and not line.startswith('#') for k,v in [line.split('=',1)] if k.startswith(('ro.build.','ro.vendor.','ro.product.','ro.vndk.','ro.board.','ro.bootimage.'))}
+                                      if '/vintf/' in '/'+low and fn.endswith('.xml'):
+                                          try:
+                                              xml=ET.parse(q).getroot(); item['vintf'][rel]={'root':xml.tag,'attributes':xml.attrib,'hals':[{'name':h.findtext('name'),'versions':[v.text for v in h.findall('version')],'fqnames':[v.text for v in h.findall('fqname')],'interfaces':[{'name':i.findtext('name'),'instances':[v.text for v in i.findall('instance')]} for i in h.findall('interface')]} for h in xml.findall('hal')]}
+                                          except ET.ParseError as e: result['errors'].append(rel+': '+str(e))
+                                      if re.search(r'\.ko(?:\.(?:gz|xz|zst))?$',fn):
+                                          proc=subprocess.run(['modinfo','-F','vermagic',str(q)],capture_output=True,text=True); item['modules'][rel]={'vermagic':proc.stdout.strip() if proc.returncode==0 else None}
+                          finally: subprocess.run(['sudo','umount',str(M)],check=True)
+                      except subprocess.CalledProcessError as e: result['errors'].append(name+': mount or unmount failed '+str(e)); raise
+                      finally: p.unlink(missing_ok=True)
+          finally:
+              (R/'deep-audit.json').write_text(json.dumps(result,indent=2))
+          if result['errors']: raise RuntimeError('Incomplete audit; inspect errors')
+          PY
+      - name: Save deep audit report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUNA61-R2-${{ matrix.id }}-NOT-FLASHABLE
+          path: report/
+          retention-days: 5
+  compare:
+    needs: audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: LUNA61-R2-*-NOT-FLASHABLE
+          path: reports
+      - name: Compare evidence
+        run: |
+          python3 - <<'PY'
+          import json,pathlib
+          a,b=[json.loads(next(pathlib.Path('reports').glob('*-'+x+'-*/deep-audit.json')).read_text()) for x in ('a14','a15')]
+          result={'flashable':False,'status':'STATIC_EVIDENCE_ONLY','boot':{'a14':a['boot'],'a15':b['boot']},'avb':{'a14':a['avb'],'a15':b['avb']},'partitions':{},'limitations':['No device boot test','No checkvintf compatibility test','No kernel symbol ABI verification','No AVB signature validation','No compatibility decision from hash equality alone']}
+          for name in sorted(a['partitions'].keys()|b['partitions'].keys()):
+              x=a['partitions'].get(name,{}); y=b['partitions'].get(name,{})
+              xf=x.get('files',{}); yf=y.get('files',{})
+              result['partitions'][name]={'only_a14':sorted(xf.keys()-yf.keys()),'only_a15':sorted(yf.keys()-xf.keys()),'changed':sorted(k for k in xf.keys()&yf.keys() if xf[k]['sha256']!=yf[k]['sha256']),'same':sorted(k for k in xf.keys()&yf.keys() if xf[k]['sha256']==yf[k]['sha256']),'vintf':{'a14':x.get('vintf',{}),'a15':y.get('vintf',{})},'modules':{'a14':x.get('modules',{}),'a15':y.get('modules',{})}}
+          pathlib.Path('comparison.json').write_text(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LUNA61-R2-COMPARISON-NOT-FLASHABLE
+          path: |
+            reports/
+            comparison.json
+          retention-days: 5
