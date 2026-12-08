@@ -1,0 +1,207 @@
+name: LUNA Lite 8.5 R1 / Hunter rootless and exact source inventory
+run-name: LUNA Lite 8.5 R1 / no ROM flash
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  hunter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+    - name: Compile Hunter M14 without injecting root
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/lite-kernel-result"
+        mkdir -p "$out"
+        printf '%s\n' 'EXPERIMENTAL SOURCE BUILD ONLY. NOT FLASHABLE. No boot image, root injection or ROM publication.' > "$out/README.txt"
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq build-essential bc bison flex libssl-dev libelf-dev dwarves rsync cpio kmod device-tree-compiler lz4 libncurses-dev python3 zstd
+        work="$RUNNER_TEMP/lite-hunter"
+        mkdir -p "$work"; cd "$work"
+        git init kernel
+        git -C kernel remote add origin https://github.com/devhunter1/android_kernel_samsung_s5e8535.git
+        git -C kernel fetch --depth=1 origin 906601a25962356b037817ed5deaa483b44b9233
+        git -C kernel checkout --detach FETCH_HEAD
+        test "$(git -C kernel rev-parse HEAD)" = 906601a25962356b037817ed5deaa483b44b9233
+        cd kernel
+        cp COPYING "$out/KERNEL-COPYING.txt"
+        git rev-parse HEAD > "$out/source-commit.txt"
+        git ls-files > "$out/source-paths.txt"
+        python3 - "$out" <<'PY_GATE'
+        import pathlib,re,sys
+        out=pathlib.Path(sys.argv[1]); cfg=pathlib.Path('arch/arm64/configs/m14x_defconfig')
+        assert cfg.is_file(),'M14 config absent'
+        s=cfg.read_text(); (out/'m14x-source-defconfig.txt').write_text(s)
+        paths=(out/'source-paths.txt').read_text().splitlines()
+        rootpaths=[p for p in paths if re.search(r'(^|/)(kernelsu(?:-next)?|sukisu(?:-ultra)?|susfs|apatch|magisk)(/|$)',p,re.I)]
+        (out/'root-paths.txt').write_text('\n'.join(rootpaths)+'\n')
+        assert not rootpaths,'Unexpected root-related tracked source paths; manual review required'
+        assert re.search(r'^CONFIG_SECURITY_SELINUX=y$',s,re.M),'SELinux absent'
+        PY_GATE
+        # No root setup scripts are run. Use the toolchain specified by Hunter's source build script.
+        mkdir -p "$work/clang"
+        curl --fail --location --retry 3 --output "$work/clang.tar.gz" 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784d.tar.gz'
+        sha256sum "$work/clang.tar.gz" > "$out/toolchain-archive.sha256"
+        tar -xzf "$work/clang.tar.gz" -C "$work/clang"
+        rm "$work/clang.tar.gz"
+        export PATH="$work/clang/bin:$PATH"
+        clang --version > "$out/toolchain-version.txt"
+        export ARCH=arm64 LLVM=1 LLVM_IAS=1 TARGET_SOC=s5e8535 PLATFORM_VERSION=13 ANDROID_MAJOR_VERSION=t DTC_FLAGS='-@' DEPMOD=depmod
+        make m14x_defconfig 2>&1 | tee "$out/configure.log"
+        make olddefconfig 2>&1 | tee -a "$out/configure.log"
+        cp .config "$out/resolved-config.txt"
+        python3 - "$out" <<'PY_CONFIG'
+        import re,sys,json,pathlib
+        out=pathlib.Path(sys.argv[1]);s=pathlib.Path('.config').read_text(); root=[x for x in s.splitlines() if re.match(r'CONFIG_(?:KSU|KERNELSU|SUSFS|APATCH|MAGISK|SUKISU)[A-Z0-9_]*=(?:y|m)$',x)]
+        keys=['CONFIG_SECURITY_SELINUX','CONFIG_SECURITY_SELINUX_DEVELOP','CONFIG_MODVERSIONS','CONFIG_MODULE_SIG','CONFIG_MODULE_SIG_FORCE','CONFIG_DRM_SAMSUNG_DPU','CONFIG_DRM_SAMSUNG_HIBERNATION','CONFIG_DRM_SAMSUNG_HIBERNATION_EARLY_WAKEUP','CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL','CONFIG_ZRAM','CONFIG_ZRAM_WRITEBACK','CONFIG_THERMAL']
+        r={'target':'SM-M146B','source':'Hunter lineage-23.2','flashable':False,'runtime_rootless_verified':False,'runtime_selinux_verified':False,'vendor_abi_verified':False,'enabled_root_options':root,'config':{k:next((x for x in s.splitlines() if x.startswith(k+'=') or x=='# '+k+' is not set'),'absent') for k in keys}}
+        (out/'config-audit.json').write_text(json.dumps(r,indent=2)+'\n')
+        assert not root,'Root configuration enabled'
+        assert 'CONFIG_SECURITY_SELINUX=y' in s.splitlines(),'SELinux missing'
+        PY_CONFIG
+        # Compile a real kernel and its modules; no repack into boot.img or flashable zip.
+        make -j"$(nproc)" Image modules 2>&1 | tee "$out/build.log"
+        test -s arch/arm64/boot/Image
+        test -s Module.symvers
+        make -s kernelrelease > "$out/kernel-release.txt"
+        cp Module.symvers "$out/Module.symvers"
+        cp arch/arm64/boot/Image "$out/Hunter-M14-Image.NOT-FLASHABLE"
+        (cd "$out"; sha256sum Hunter-M14-Image.NOT-FLASHABLE Module.symvers > SHA256SUMS.txt)
+        printf '%s\n' 'KERNEL_COMPILED; stock vendor module CRC/signature and actual boot compatibility remain unverified.' > "$out/status.txt"
+    - name: Upload non-flashable result and diagnostics
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LITE-KERNEL-RESULT-NOT-FLASHABLE
+        path: lite-kernel-result/
+        retention-days: 3
+        if-no-files-found: warn
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - name: Inspect stock and S23 FE original firmware
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/lite-firmware-result"
+        mkdir -p "$out"
+        printf '%s\n' 'READ ONLY: source inventory for selective AI removal, SSRM and display matching. No APK modification, no ROM or OTA.' > "$out/README.txt"
+        work="$RUNNER_TEMP/lite-fw"; mkdir -p "$work"; cd "$work"
+        sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+        bt="$sdk/build-tools/36.0.0"
+        if [[ ! -x "$bt/aapt2" || ! -x "$bt/apksigner" ]]; then "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'build-tools;36.0.0'; fi
+        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        sudo docker system prune -af || true
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq lz4 e2fsprogs
+        python3 -c 'import shutil; assert shutil.disk_usage(".").free >= 30*2**30, "Need 30 GiB free"'
+        git init engine
+        git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+        git -C engine fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+        git -C engine checkout --detach FETCH_HEAD
+        test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+        cp engine/LICENSE "$out/ENGINE-LICENSE.txt"
+        cp engine/objectives/m14x/m14x.sh "$out/recore-m14-config.sh.txt"
+        cp engine/recore/_nuke_bloat/Debloat.sh "$out/recore-original-debloat.sh.txt"
+        cp engine/platform/m14x/kernel.sh "$out/recore-original-kernel.sh.txt"
+        find engine/platform/m14x -type f -print0 | sort -z | xargs -0 sha256sum > "$out/recore-platform-sha256.txt"
+        chmod +x engine/prebuilts/samloader/samloader engine/prebuilts/android-tools/{lpdump,lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+        cat > extract.py <<'PY_EXTRACT'
+        import sys, zipfile, tarfile, shutil
+        from pathlib import Path
+        fw,out=map(Path,sys.argv[1:3]); build=sys.argv[3]
+        with zipfile.ZipFile(fw) as z:
+            aps=[i for i in z.infolist() if Path(i.filename).name.startswith('AP_'+build) and i.filename.endswith(('.tar','.tar.md5'))]
+            if len(aps)!=1: raise RuntimeError('Unique exact firmware AP missing')
+            found=0
+            with z.open(aps[0]) as f,tarfile.open(fileobj=f,mode='r|*') as t:
+                for m in t:
+                    if m.isfile() and Path(m.name).name=='super.img.lz4':
+                        if found: raise RuntimeError('Duplicate super image')
+                        with t.extractfile(m) as src,out.open('xb') as dst:shutil.copyfileobj(src,dst,8*1024**2)
+                        if out.stat().st_size!=m.size:raise RuntimeError('Truncated image')
+                        found+=1
+            if found!=1:raise RuntimeError('Firmware compressed super missing')
+        PY_EXTRACT
+        cat > inventory.py <<'PY_INVENTORY'
+        import sys,re,json,hashlib,subprocess,zipfile
+        from pathlib import Path
+        root,out,bt=map(Path,sys.argv[1:4]); label=sys.argv[4]
+        out.mkdir(parents=True,exist_ok=True)
+        sha=lambda p:hashlib.file_digest(p.open('rb'),'sha256').hexdigest()
+        # Names are search hints, not deletion permission. Include actual manifests and required libraries.
+        ai=re.compile(r'generative|genai|galaxyai|photo.?remaster|photo.?editor|offline.?language|bard|gemini|smart.?select|ai.?core|ai.?service|translation|interpreter|writing.?assist|summari|sketch.?to.?image|now.?brief|smart.?suggest|avatar|aremoji',re.I)
+        protected=re.compile(r'settings|systemui|sdhms|healthmanager|thermal|ssrm|siop|ims|telephony|bluetooth|nfc|camera|gallery|dressroom|wallpaper|account|keystore|keychain|permission|knox|auth|fingerprint|launcher|oneuihome|gms|vending|framework|updatecenter|setupwizard',re.I)
+        r={'source':label,'flashable':False,'modified':False,'apk_candidates':[],'ssrm':[],'display':[]}
+        for p in sorted(root.rglob('*')):
+            if p.is_symlink() or not p.is_file():continue
+            rel=str(p.relative_to(root)); n=p.name
+            if n.endswith('.apk') and ai.search(rel):
+                q=subprocess.run([str(bt/'aapt2'),'dump','badging',str(p)],capture_output=True,text=True)
+                m=subprocess.run([str(bt/'aapt2'),'dump','xmltree',str(p),'--file','AndroidManifest.xml'],capture_output=True,text=True)
+                pkg=re.search(r"^package: name='([^']+)'",q.stdout,re.M)
+                signer=subprocess.run([str(bt/'apksigner'),'verify','--print-certs',str(p)],capture_output=True,text=True)
+                shared=bool(re.search('sharedUserId',m.stdout,re.I)); priv='/priv-app/' in '/'+rel
+                # No automatic removal: even standalone APKs may be referenced by other Samsung packages.
+                r['apk_candidates'].append({'path':rel,'bytes':p.stat().st_size,'sha256':sha(p),'package':pkg.group(1) if pkg else None,'privileged':priv,'shared_uid':shared,'protected_or_shared':bool(protected.search(rel+' '+(pkg.group(1) if pkg else ''))) or priv or shared,'manifest_ok':m.returncode==0,'signature_ok':signer.returncode==0,'uses_libraries':[x for x in q.stdout.splitlines() if x.startswith('uses-library')],'decision':'MANUAL_DEPENDENCY_REVIEW_ONLY'})
+            if n in ('ssrm.jar','SamsungDeviceHealthManagerService.apk') or re.search(r'(siop|ssrm).*\.xml$',n,re.I):
+                entry={'path':rel,'bytes':p.stat().st_size,'sha256':sha(p)}
+                if n.endswith(('.apk','.jar')):
+                    try:
+                        with zipfile.ZipFile(p) as z:entry['policy_members']=[{'path':x.filename,'bytes':x.file_size} for x in z.infolist() if re.search(r'siop|ssrm|dvfs|thermal',x.filename,re.I) and not x.is_dir()][:500]
+                    except zipfile.BadZipFile:entry['archive_error']=True
+                r['ssrm'].append(entry)
+            if n.endswith(('.xml','.conf','.rc','.json')) and re.search(r'brightness|backlight|displayconfig|display_config|lightsensor|hbm|power_profile|thermal',n,re.I) and p.stat().st_size<4*1024**2:
+                r['display'].append({'path':rel,'sha256':sha(p),'bytes':p.stat().st_size})
+        (out/'inventory.json').write_text(json.dumps(r,indent=2,ensure_ascii=False)+'\n')
+        print(label,'AI candidate count',len(r['apk_candidates']),'SSRM entries',len(r['ssrm']),'display config entries',len(r['display']))
+        PY_INVENTORY
+        python3 -m py_compile extract.py inventory.py
+        # Extract sequentially on one runner to limit storage. Only exact stock and upstream S23 FE source.
+        for label in stock donor; do
+          if [[ "$label" == stock ]]; then
+            model=SM-M146B; region=TUR; build=M146BXXSFDZI1; version=M146BXXSFDZI1/M146BOJMFDZI1/M146BXXSFDZI1/M146BXXSFDZI1
+          else
+            model=SM-S711B; region=INS; build=S711BXXSIGZH9; version=S711BXXSIGZH9/S711BODMIGZH9/S711BXXSIGZH9/S711BXXSIGZH9
+          fi
+          mkdir -p "$out/$label"
+          engine/prebuilts/samloader/samloader download --model "$model" --region "$region" --version "$version" -o firmware.zip
+          python3 extract.py firmware.zip super.img.lz4 "$build"
+          rm firmware.zip
+          lz4 -d super.img.lz4 super.img; rm super.img.lz4
+          if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then
+            engine/prebuilts/android-tools/simg2img super.img super.raw; rm super.img; mv super.raw super.img
+          fi
+          if [[ "$label" == stock ]]; then printf '%s  %s\n' 285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b super.img | sha256sum -c -; fi
+          engine/prebuilts/android-tools/lpdump super.img > "$out/$label/lpdump.txt"
+          mkdir parts tree
+          engine/prebuilts/android-tools/lpunpack super.img parts; rm super.img
+          count=0
+          for part in parts/*.img; do
+            name=$(basename "$part" .img)
+            case "$name" in system|system_a|system_b|product|product_a|product_b|system_ext|system_ext_a|system_ext_b|vendor|vendor_a|vendor_b|odm|odm_a|odm_b) ;; *) rm "$part"; continue;; esac
+            [[ $(stat -c %s "$part") -gt 4096 ]] || { rm "$part"; continue; }
+            mkdir "tree/$name"
+            if [[ $(od -An -tx1 -j1024 -N4 "$part" | tr -d ' \n') == e2e1f5e0 ]]; then
+              engine/prebuilts/erofs-utils/fsck.erofs --extract="tree/$name" "$part"
+            elif [[ $(od -An -tx1 -j1080 -N2 "$part" | tr -d ' \n') == 53ef ]]; then
+              debugfs -R "rdump / tree/$name" "$part"
+            else echo "Unknown partition format $name"; exit 1; fi
+            rm "$part"; count=$((count+1))
+          done
+          [[ "$count" -gt 0 ]]
+          python3 inventory.py tree "$out/$label" "$bt" "$label"
+          rm -rf tree parts
+        done
+        printf '%s\n' 'Both original firmware inventories generated. No Samsung APK was changed; no thermal limits were modified.' > "$out/status.txt"
+    - name: Upload non-flashable result and diagnostics
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LITE-FIRMWARE-RESULT-NOT-FLASHABLE
+        path: lite-firmware-result/
+        retention-days: 3
+        if-no-files-found: warn
