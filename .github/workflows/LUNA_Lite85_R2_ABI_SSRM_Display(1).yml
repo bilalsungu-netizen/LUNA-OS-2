@@ -1,0 +1,266 @@
+name: LUNA Lite 8.5 R2 / Hunter ABI and safe source gate
+run-name: LUNA Lite 8.5 R2 / exact R1 ABI + SSRM + display
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - name: Retrieve exact R1 kernel artifact from completed run
+      uses: actions/download-artifact@v4
+      with:
+        name: LITE-KERNEL-RESULT-NOT-FLASHABLE
+        run-id: 48053033954
+        github-token: ${{ github.token }}
+        path: r1-kernel
+    - name: Verify R1 source and hashes
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$GITHUB_WORKSPACE/r1-kernel"
+        printf '%s\n' '01ed96c97ab6103b2ede6ceaf3e98e0b9be305685ee64bf208e4dbf6d80ab5d1  Module.symvers' '4e0adb0b02894024a956220a26cfce4b4f38cf8d391dfbc2c12136e927fc4f70  Hunter-M14-Image.NOT-FLASHABLE' | sha256sum -c -
+        test "$(cat source-commit.txt)" = 906601a25962356b037817ed5deaa483b44b9233
+        test "$(cat kernel-release.txt)" = 5.15.211-android13-8
+    - name: Compare vendor module CRCs and inspect original signed firmware
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/lite-r2-result"
+        mkdir -p "$out"
+        printf '%s\n' 'R2: actual R1 module CRC comparison, original signed thermal/AI manifest and display resource audit. NOT FLASHABLE.' > "$out/README.txt"
+        work="$RUNNER_TEMP/lite-r2-fw"; mkdir -p "$work"; cd "$work"
+        sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+        bt="$sdk/build-tools/36.0.0"
+        if [[ ! -x "$bt/aapt2" || ! -x "$bt/apksigner" ]]; then "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'build-tools;36.0.0'; fi
+        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        sudo docker system prune -af || true
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq lz4 e2fsprogs kmod zstd xz-utils
+        python3 -c 'import shutil; assert shutil.disk_usage(".").free >= 30*2**30, "Need 30 GiB free"'
+        git init engine
+        git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+        git -C engine fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+        git -C engine checkout --detach FETCH_HEAD
+        test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+        cp engine/LICENSE "$out/ENGINE-LICENSE.txt"
+        cp engine/objectives/m14x/m14x.sh "$out/recore-m14-config.sh.txt"
+        cp engine/recore/_nuke_bloat/Debloat.sh "$out/recore-original-debloat.sh.txt"
+        cp engine/platform/m14x/kernel.sh "$out/recore-original-kernel.sh.txt"
+        find engine/platform/m14x -type f -print0 | sort -z | xargs -0 sha256sum > "$out/recore-platform-sha256.txt"
+        chmod +x engine/prebuilts/samloader/samloader engine/prebuilts/android-tools/{lpdump,lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+        cat > extract.py <<'PY_EXTRACT'
+        import sys, zipfile, tarfile, shutil
+        from pathlib import Path
+        fw,out=map(Path,sys.argv[1:3]); build=sys.argv[3]; stock=sys.argv[4]=='stock'
+        wanted={'super.img.lz4'}|({'vendor_boot.img.lz4','boot.img.lz4','dtbo.img.lz4'} if stock else set()); found=set()
+        with zipfile.ZipFile(fw) as z:
+            aps=[i for i in z.infolist() if Path(i.filename).name.startswith('AP_'+build) and i.filename.endswith(('.tar','.tar.md5'))]
+            assert len(aps)==1,'Unique exact firmware AP missing'
+            with z.open(aps[0]) as f,tarfile.open(fileobj=f,mode='r|*') as t:
+                for m in t:
+                    name=Path(m.name).name
+                    if not m.isfile() or name not in wanted:continue
+                    assert name not in found,'Duplicate '+name
+                    dst=out if name=='super.img.lz4' else out.parent/name
+                    with t.extractfile(m) as s,dst.open('xb') as d:shutil.copyfileobj(s,d,8*1024**2)
+                    assert dst.stat().st_size==m.size,'Truncated '+name
+                    found.add(name)
+        assert found==wanted,'Missing: '+str(wanted-found)
+        PY_EXTRACT
+        cat > audit.py <<'PY_AUDIT'
+        import sys, re, json, hashlib, subprocess, gzip, struct, zipfile, pathlib, tempfile, collections, xml.etree.ElementTree as ET
+        P=pathlib.Path
+        mode=sys.argv[1]
+        sha=lambda p:hashlib.file_digest(p.open('rb'),'sha256').hexdigest()
+        def save(p,d): p.write_text(json.dumps(d,ensure_ascii=False,indent=2)+'\n')
+        def run(*args):
+            r=subprocess.run([str(x) for x in args],capture_output=True,text=True,errors='replace');return r.returncode,r.stdout,r.stderr
+
+        def unpack_cpio(data,dest):
+            count=0; pos=0
+            while pos+110<=len(data):
+                if data[pos:pos+6] not in (b'070701',b'070702'):
+                    if not data[pos:].strip(b'\0'):break
+                    raise ValueError('Not newc cpio at '+str(pos))
+                vals=[int(data[pos+6+i*8:pos+14+i*8],16) for i in range(13)]; sz=vals[6];ns=vals[11];pos+=110
+                if ns<1 or pos+ns>len(data):raise ValueError('Bad cpio name')
+                name=data[pos:pos+ns-1].decode('utf-8','replace');pos=(pos+ns+3)&~3
+                if pos+sz>len(data):raise ValueError('Truncated cpio')
+                if name=='TRAILER!!!':break
+                q=P(name)
+                if q.is_absolute() or '..' in q.parts:raise ValueError('Unsafe cpio path')
+                if vals[1]&0o170000==0o100000 and (re.search(r'\.ko(?:\.(?:xz|gz|zst))?$',name) or re.search(r'(^|/)(modules\.[^/]+|[^/]+\.rc|[^/]*fstab[^/]*)$',name)):
+                    target=dest/q;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(data[pos:pos+sz]);count+=1
+                pos=(pos+sz+3)&~3
+            return count
+
+        def vendor_ramdisk(img,dest):
+            b=img.read_bytes();assert b[:8]==b'VNDRBOOT','invalid vendor_boot';v,page=struct.unpack_from('<II',b,8);rs=struct.unpack_from('<I',b,24)[0];hs,ds=struct.unpack_from('<II',b,2096)
+            assert v in (3,4) and page in (2048,4096,8192,16384) and 2112<=hs<=page
+            align=lambda x:(x+page-1)//page*page
+            start=align(hs); assert start+rs<=len(b);ram=b[start:start+rs]; fragments=[]
+            if v==4:
+                ts,n,es=struct.unpack_from('<III',b,2112);table=align(start+rs)+align(ds);assert es>=108 and n*es<=ts and table+ts<=len(b)
+                for i in range(n):
+                    off=table+i*es;size,offset,typ=struct.unpack_from('<III',b,off);assert offset+size<=len(ram);fragments.append((i,ram[offset:offset+size]))
+            else:fragments=[(0,ram)]
+            reports=[]
+            for i,f in fragments:
+                try:
+                    if f[:2]==b'\x1f\x8b':f=gzip.decompress(f)
+                    elif f[:4] in (b'\x02\x21\x4c\x18',b'\x04\x22\x4d\x18'):
+                        r=subprocess.run(['lz4','-dc'],input=f,capture_output=True,check=True);f=r.stdout
+                    d=dest/str(i);d.mkdir(parents=True,exist_ok=True);reports.append({'fragment':i,'files':unpack_cpio(f,d)})
+                except Exception as e:reports.append({'fragment':i,'error':str(e)})
+            return {'header_version':v,'sha256':sha(img),'fragments':reports}
+
+        def modules(root,symvers,out):
+            exports={}; conflicting=set()
+            for line in symvers.read_text().splitlines():
+                a=line.split();
+                if len(a)<3:continue
+                crc,sym,provider=a[:3]
+                if sym in exports and exports[sym][0]!=int(crc,16):conflicting.add(sym)
+                exports[sym]=(int(crc,16),provider)
+            rows=[]
+            for p in sorted(root.rglob('*')):
+                if p.is_symlink() or not p.is_file() or not re.search(r'\.ko(?:\.(?:xz|gz|zst))?$',p.name):continue
+                rc,raw,err=run('modprobe','--show-modversions',p)
+                if rc:rc,raw,err=run('modprobe','--dump-modversions',p)
+                req={}
+                for line in raw.splitlines():
+                    m=re.fullmatch(r'\s*(0x[0-9a-fA-F]+)\s+(\S+)\s*',line)
+                    if m:req[m[2]]=int(m[1],16)
+                get=lambda key:run('modinfo','-F',key,p)[1].strip()
+                missing=[s for s in req if s not in exports];bad=[{'symbol':s,'stock':hex(c),'hunter':hex(exports[s][0])} for s,c in req.items() if s in exports and c!=exports[s][0]]
+                providers=collections.Counter(exports[s][1] for s in req if s in exports and exports[s][0]==req[s])
+                rows.append({'path':str(p.relative_to(root)),'sha256':sha(p),'vermagic':get('vermagic'),'signer':get('signer'),'sig_key':get('sig_key'),'depends':get('depends'),'required_crc_count':len(req),'modprobe_rc':rc,'modprobe_error':err[:400],'missing':missing,'crc_mismatch':bad,'conflicting_exports':[s for s in req if s in conflicting],'matching_export_providers':dict(providers),'static_crc_match':bool(req) and not(rc or missing or bad or any(s in conflicting for s in req))})
+            return {'module_count':len(rows),'static_crc_match':sum(x['static_crc_match'] for x in rows),'incompatible_or_unverified':sum(not x['static_crc_match'] for x in rows),'runtime_abi_verified':False,'notes':'CRC match alone does not establish KMI, module dependency availability, signature trust, CFI, DTB or boot compatibility. R1 artifact has no replacement .ko files.','modules':rows}
+
+        def inspect(root,out,bt,label):
+            out.mkdir(parents=True,exist_ok=True)
+            protected=re.compile(r'settings|systemui|sdhms|healthmanager|thermal|ssrm|siop|ims|telephony|bluetooth|nfc|camera|gallery|dressroom|wallpaper|account|keystore|keychain|permission|knox|auth|fingerprint|launcher|oneuihome|gms|vending|framework|updatecenter|setupwizard',re.I)
+            target={'BardShell','AREmojiEditor','AvatarEmojiSticker','PhotoEditor_AIFull','PhotoEditor_Lite','PhotoRemasterService','SamsungSmartSuggestions','BixbyInterpreter','AREmoji','StickerFaceARAvatar','MhsAiService','WifiAiService','AvatarPicker'}
+            key=re.compile(r'brightness|backlight|hbm|high.?brightness|ambient.?lux|auto.?brightness|display.?config|light.?sensor|power.?profile|thermal|siop|ssrm|seamless|refresh.?rate',re.I)
+            aps=[];pol=[];display=[];cfg=[];refs=collections.defaultdict(list);pkgs={}
+            allfiles=[p for p in sorted(root.rglob('*')) if p.is_file() and not p.is_symlink()]
+            for p in allfiles:
+                rel=str(p.relative_to(root));n=p.name
+                if n.endswith('.apk') and (p.stem in target or n=='SamsungDeviceHealthManagerService.apk'):
+                    rc,bad,e=run(bt/'aapt2','dump','badging',p);mrc,manifest,me=run(bt/'aapt2','dump','xmltree',p,'--file','AndroidManifest.xml');src,sig,se=run(bt/'apksigner','verify','--print-certs',p)
+                    pkg=re.search(r"^package: name='([^']+)'",bad,re.M); pkg=pkg[1] if pkg else None
+                    cert=re.findall(r'certificate SHA-256 digest:\s*([a-fA-F0-9]+)',sig)
+                    rec={'path':rel,'package':pkg,'bytes':p.stat().st_size,'sha256':sha(p),'signature_ok':src==0,'certs':cert,'manifest_ok':mrc==0 and rc==0,'privileged':'/priv-app/' in '/'+rel,'shared_uid':bool(re.search('sharedUserId',manifest,re.I)),'protected':bool(protected.search(rel+' '+(pkg or ''))),'uses_libraries':[x for x in bad.splitlines() if x.startswith('uses-library')],'manifest_file':n+'.manifest.txt'}
+                    (out/(n+'.manifest.txt')).write_text(manifest+'\n'+bad+'\n'+sig+'\n'+me+se);aps.append(rec)
+                    if pkg:pkgs[pkg]=n
+                if n in ('SamsungDeviceHealthManagerService.apk','ssrm.jar'):
+                    try:
+                        with zipfile.ZipFile(p) as z:
+                            for member in z.infolist():
+                                if member.is_dir() or not re.search(r'(siop|ssrm|dvfs|thermal)',member.filename,re.I) or member.file_size>2**20:continue
+                                if not re.search(r'(default|model|m14x|s5e8535)',member.filename,re.I):continue
+                                b=z.read(member); item={'apk':rel,'member':member.filename,'size':len(b),'sha256':hashlib.sha256(b).hexdigest(),'header_hex':b[:16].hex()}
+                                try: x=ET.fromstring(b);item['xml_root']=x.tag;item['xml_parsed']=True
+                                except ET.ParseError:item['xml_parsed']=False
+                                pol.append(item);d=out/'policy-samples';d.mkdir(exist_ok=True);(d/(n+'__'+member.filename.replace('/','_'))).write_bytes(b)
+                    except zipfile.BadZipFile:pass
+                if n.endswith(('.xml','.conf','.rc','.json','.prop')) and p.stat().st_size<=2*1024**2:
+                    b=p.read_bytes();t=b.decode('utf-8','replace');lines=[x[:800] for x in t.splitlines() if key.search(x)]
+                    if lines or key.search(rel):
+                        cfg.append({'path':rel,'sha256':sha(p),'matches':lines[:80]})
+                if n=='framework-res.apk' or ('/overlay/' in '/'+rel and n.endswith('.apk') and re.search(r'framework|display|config|systemui|device|m14|s23',n,re.I)):
+                    rc,s,e=run(bt/'aapt2','dump','resources',p);ls=s.splitlines();indices=set()
+                    for i,x in enumerate(ls):
+                        if key.search(x):indices.update(range(max(0,i-1),min(i+10,len(ls))))
+                    if indices:display.append({'path':rel,'sha256':sha(p),'dump_rc':rc,'resource_lines':[ls[i][:1500] for i in sorted(indices)[:2500]]})
+            # Search explicit package references in text policy files. Does not establish all DEX/runtime dependencies.
+            for p in allfiles:
+                if p.suffix not in ('.xml','.rc','.conf','.prop','.json') or p.stat().st_size>2*1024**2:continue
+                t=p.read_bytes();
+                for pkg in pkgs:
+                    if pkg.encode() in t:refs[pkg].append(str(p.relative_to(root)))
+            for a in aps:a['text_package_references']=refs.get(a['package'],[])
+            save(out/'deep-inventory.json',{'source':label,'apks':aps,'policy_samples':pol,'display_resources':display,'display_and_thermal_configs':cfg,'modified':False,'note':'Original firmware only. Overlay resources may be runtime-overridden. No thermal or APK modifications.'})
+
+        if mode=='ramdisk':
+            img,dest,out=map(P,sys.argv[2:5]);dest.mkdir(parents=True,exist_ok=True);save(out,vendor_ramdisk(img,dest))
+        elif mode=='modules':
+            root,symvers,out=map(P,sys.argv[2:5]);save(out,modules(root,symvers,out))
+        elif mode=='inspect':
+            root,out,bt=map(P,sys.argv[2:5]);inspect(root,out,bt,sys.argv[5])
+        elif mode=='compare':
+            out=P(sys.argv[2]);s=json.loads((out/'stock/deep-inventory.json').read_text());d=json.loads((out/'donor/deep-inventory.json').read_text());sm={a['package']:a for a in s['apks'] if a['package']};plan=[]
+            for a in d['apks']:
+                if a['path'].endswith('SamsungDeviceHealthManagerService.apk'):continue
+                old=sm.get(a['package']);decision='KEEP_PENDING_DEPENDENCY_REVIEW'
+                if a['package']=='com.google.android.apps.bard':decision='OPTIONAL_UPSTREAM_ALREADY_REMOVES' # no changes applied
+                elif a['package'] in ('com.samsung.android.aremojieditor','com.sec.android.mimage.avatarstickers'):decision='UPSTREAM_ALREADY_REMOVES'
+                elif a['package']=='com.sec.android.mimage.photoretouching':decision='LITE_REPLACEMENT_CANDIDATE' if old and old['certs'] and a['certs']==old['certs'] and old['signature_ok'] and a['signature_ok'] and old['manifest_ok'] and a['manifest_ok'] else 'KEEP_SIGNATURE_OR_MANIFEST_GATE_FAILED'
+                plan.append({'donor':a,'stock_same_package':old,'decision':decision,'potential_byte_delta':a['bytes']-old['bytes'] if old else a['bytes']})
+            sa=next(a for a in s['apks'] if a['path'].endswith('SamsungDeviceHealthManagerService.apk'));da=next(a for a in d['apks'] if a['path'].endswith('SamsungDeviceHealthManagerService.apk'))
+            save(out/'R2-decision.json',{'flashable':False,'rootless_runtime_verified':False,'ssrm_fixed':False,'display_fixed':False,'stock_ssrm':sa,'donor_ssrm':da,'ssrm_same_nonempty_signer':bool(sa['certs'] and sa['certs']==da['certs'] and sa['signature_ok'] and da['signature_ok']),'debloat_plan':plan,'apk_changes':0,'notes':'Never re-sign or copy thermal APK until framework ABI/dependencies verified; no policy limits changed. Upstream removals are not additional savings. Candidate photo editor still requires compatibility review.'})
+        else:raise ValueError(mode)
+        PY_AUDIT
+        python3 -m py_compile extract.py audit.py
+        # Extract sequentially on one runner to limit storage. Only exact stock and upstream S23 FE source.
+        for label in stock donor; do
+          if [[ "$label" == stock ]]; then
+            model=SM-M146B; region=TUR; build=M146BXXSFDZI1; version=M146BXXSFDZI1/M146BOJMFDZI1/M146BXXSFDZI1/M146BXXSFDZI1
+          else
+            model=SM-S711B; region=INS; build=S711BXXSIGZH9; version=S711BXXSIGZH9/S711BODMIGZH9/S711BXXSIGZH9/S711BXXSIGZH9
+          fi
+          mkdir -p "$out/$label"
+          engine/prebuilts/samloader/samloader download --model "$model" --region "$region" --version "$version" -o firmware.zip
+          python3 extract.py firmware.zip super.img.lz4 "$build" "$label"
+          rm firmware.zip
+          lz4 -d super.img.lz4 super.img; rm super.img.lz4
+          if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then
+            engine/prebuilts/android-tools/simg2img super.img super.raw; rm super.img; mv super.raw super.img
+          fi
+          if [[ "$label" == stock ]]; then printf '%s  %s\n' 285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b super.img | sha256sum -c -; fi
+          engine/prebuilts/android-tools/lpdump super.img > "$out/$label/lpdump.txt"
+          mkdir parts tree
+          engine/prebuilts/android-tools/lpunpack super.img parts; rm super.img
+          count=0
+          for part in parts/*.img; do
+            name=$(basename "$part" .img)
+            case "$name" in system|system_a|system_b|product|product_a|product_b|system_ext|system_ext_a|system_ext_b|vendor|vendor_a|vendor_b|odm|odm_a|odm_b|vendor_dlkm|vendor_dlkm_a|vendor_dlkm_b|system_dlkm|system_dlkm_a|system_dlkm_b|odm_dlkm|odm_dlkm_a|odm_dlkm_b) ;; *) rm "$part"; continue;; esac
+            [[ $(stat -c %s "$part") -gt 4096 ]] || { rm "$part"; continue; }
+            mkdir "tree/$name"
+            if [[ $(od -An -tx1 -j1024 -N4 "$part" | tr -d ' \n') == e2e1f5e0 ]]; then
+              engine/prebuilts/erofs-utils/fsck.erofs --extract="tree/$name" "$part"
+            elif [[ $(od -An -tx1 -j1080 -N2 "$part" | tr -d ' \n') == 53ef ]]; then
+              debugfs -R "rdump / tree/$name" "$part"
+            else echo "Unknown partition format $name"; exit 1; fi
+            rm "$part"; count=$((count+1))
+          done
+          [[ "$count" -gt 0 ]]
+          python3 audit.py inspect tree "$out/$label" "$bt" "$label"
+          if [[ "$label" == stock ]]; then
+            for name in boot vendor_boot dtbo; do
+              lz4 -d "$name.img.lz4" "$name.img"; rm "$name.img.lz4"
+            done
+            sha256sum boot.img vendor_boot.img dtbo.img > "$out/stock/boot-chain-sha256.txt"
+            python3 audit.py ramdisk vendor_boot.img tree/stock_vendor_ramdisk "$out/stock/vendor-boot-report.json"
+            python3 audit.py modules tree "$GITHUB_WORKSPACE/r1-kernel/Module.symvers" "$out/stock/module-crc-audit.json"
+            mkdir -p recore-tree
+            python3 audit.py ramdisk engine/platform/m14x/img/vendor_boot.img recore-tree/vendor_ramdisk "$out/recore-vendor-boot-report.json"
+            python3 audit.py modules recore-tree "$GITHUB_WORKSPACE/r1-kernel/Module.symvers" "$out/recore-module-crc-audit.json"
+            rm -rf recore-tree boot.img vendor_boot.img dtbo.img
+          fi
+          rm -rf tree parts
+        done
+        python3 audit.py compare "$out"
+        printf '%s\n' 'R2 static audit complete. Check CRC mismatches, unreadable ramdisks and APK compatibility decisions. NOT FLASHABLE; no changes to firmware.' > "$out/status.txt"
+    - name: Upload R2 diagnostics (never flash)
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R2-ABI-SSRM-DISPLAY-NOT-FLASHABLE
+        path: lite-r2-result/
+        retention-days: 3
+        if-no-files-found: warn
