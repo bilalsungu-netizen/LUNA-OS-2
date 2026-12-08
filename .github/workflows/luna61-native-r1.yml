@@ -1,0 +1,174 @@
+name: LUNA 6.1 Native R1 - firmware audit
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: a14
+            pda: M146BXXS8CYB1
+            csc: M146BOJM8CYB1
+          - id: a15
+            pda: M146BXXSFDZI1
+            csc: M146BOJMFDZI1
+    env:
+      PDA: ${{ matrix.pda }}
+      CSC: ${{ matrix.csc }}
+      ID: ${{ matrix.id }}
+      A14_URL: ${{ secrets.LUNA61_A14_URL }}
+      A15_URL: ${{ secrets.LUNA61_A15_URL }}
+    steps:
+      - name: Prepare tools
+        run: |
+          set -euo pipefail
+          mkdir -p report work
+          python3 -m venv .venv
+          .venv/bin/pip install lz4
+          df -h .
+      - name: Download exact firmware
+        run: |
+          set -euo pipefail
+          if [ "$ID" = a14 ]; then url="$A14_URL"; else url="$A15_URL"; fi
+          if [ -n "$url" ]; then
+            curl --fail --silent --show-error --location --retry 3 --output work/firmware.zip "$url"
+          else
+            .venv/bin/pip install 'git+https://github.com/Azkali/samloader.git'
+            version="$PDA/$CSC/$PDA/$PDA"
+            .venv/bin/samloader -m SM-M146B -r TUR download -v "$version" -O work
+            mapfile -t files < <(find work -maxdepth 1 -type f \( -name '*.enc2' -o -name '*.enc4' \))
+            test "${#files[@]}" -eq 1
+            enc="${files[0]}"
+            .venv/bin/samloader -m SM-M146B -r TUR decrypt -v "$version" -V "${enc: -1}" -i "$enc" -o work/firmware.zip
+            rm "$enc"
+          fi
+          .venv/bin/python -m zipfile -l work/firmware.zip > report/archive-list.txt
+      - name: Inventory firmware images and logical partitions
+        run: |
+          set -euo pipefail
+          .venv/bin/python - <<'PY'
+          import os,json,hashlib,struct,zipfile,tarfile,pathlib
+          import lz4.frame
+          pda=os.environ['PDA']; csc=os.environ['CSC']
+          result={'pda':pda,'csc':csc,'device':'SM-M146B','region':'TUR','flashable':False,'images':{},'logical_partitions':{}}
+          def digest(f):
+              h=hashlib.sha256()
+              while b:=f.read(1024*1024): h.update(b)
+              return h.hexdigest()
+          def prefix(f, limit=1024*1024):
+              first=f.read(28)
+              if len(first)<28 or first[:4]!=b'\x3a\xff\x26\xed':
+                  return first+f.read(limit-len(first))
+              _,major,minor,fh,ch,bs,blocks,chunks,crc=struct.unpack('<I4H4I',first)
+              if major!=1 or fh<28 or ch<12 or not 0<bs<=1048576: raise ValueError('bad sparse header')
+              f.read(fh-28); out=bytearray()
+              for _ in range(chunks):
+                  hdr=f.read(ch)
+                  typ,_,count,total=struct.unpack_from('<2H2I',hdr)
+                  n=count*bs; need=min(n,limit-len(out))
+                  if typ==0xcac1:
+                      if total!=ch+n: raise ValueError('bad raw chunk')
+                      out.extend(f.read(need))
+                  elif typ==0xcac2:
+                      fill=f.read(4); out.extend((fill*((need+3)//4))[:need])
+                  elif typ==0xcac3:
+                      out.extend(bytes(need))
+                  elif typ==0xcac4:
+                      f.read(4)
+                  else: raise ValueError('unknown sparse chunk')
+                  if len(out)>=limit: break
+              return bytes(out)
+          def lp(data):
+              geo=4096
+              if struct.unpack_from('<I',data,geo)[0]!=0x616c4467: raise ValueError('LP geometry magic absent')
+              maxsize,slots,block=struct.unpack_from('<III',data,geo+40)
+              off=12288
+              if struct.unpack_from('<I',data,off)[0]!=0x414c5030: raise ValueError('LP header magic absent')
+              major,minor,hs=struct.unpack_from('<HHI',data,off+4)
+              ts=struct.unpack_from('<I',data,off+44)[0]
+              if hs<128 or off+hs+ts>len(data): raise ValueError('LP tables outside prefix')
+              header=bytearray(data[off:off+hs]); expected=bytes(header[12:44]); header[12:44]=bytes(32)
+              if hashlib.sha256(header).digest()!=expected: raise ValueError('LP header checksum mismatch')
+              tables=data[off+hs:off+hs+ts]
+              if hashlib.sha256(tables).digest()!=data[off+48:off+80]: raise ValueError('LP tables checksum mismatch')
+              po,pn,ps=struct.unpack_from('<III',data,off+80)
+              eo,en,es=struct.unpack_from('<III',data,off+92)
+              if ps<52 or es<24 or po+pn*ps>ts or eo+en*es>ts: raise ValueError('invalid LP table')
+              parts={}
+              for i in range(pn):
+                  pos=po+i*ps
+                  name=tables[pos:pos+36].split(b'\0')[0].decode()
+                  attr,start,count,group=struct.unpack_from('<IIII',tables,pos+36)
+                  if start+count>en: raise ValueError('invalid extent range')
+                  sectors=sum(struct.unpack_from('<Q',tables,eo+j*es)[0] for j in range(start,start+count))
+                  parts[name]={'bytes':sectors*512,'attributes':attr,'group_index':group}
+              return {'major':major,'minor':minor,'metadata_max_size':maxsize,'slots':slots,'logical_block_size':block,'partitions':parts}
+          with open('work/firmware.zip','rb') as f: result['zip_sha256']=digest(f)
+          with zipfile.ZipFile('work/firmware.zip') as z:
+              entries=z.infolist()
+              for role,expected in [('AP',pda),('BL',pda),('CP',pda),('CSC',csc)]:
+                  matches=[i for i in entries if pathlib.PurePosixPath(i.filename).name.startswith(role+'_') and i.filename.endswith(('.tar.md5','.tar'))]
+                  if len(matches)!=1 or expected not in matches[0].filename:
+                      raise RuntimeError('missing or mismatched '+role+' archive')
+                  with z.open(matches[0]) as src, tarfile.open(fileobj=src,mode='r|*') as tar:
+                      for member in tar:
+                          if not member.isfile(): continue
+                          name=pathlib.PurePosixPath(member.name).name
+                          key=role+'/'+name
+                          if key in result['images']: raise RuntimeError('duplicate image '+key)
+                          result['images'][key]={'stored_bytes':member.size,'stored_sha256':digest(tar.extractfile(member))}
+                          if name.startswith('super.img') and role=='AP': result['super_member']=member.name
+              if 'super_member' not in result: raise RuntimeError('super.img missing')
+              ap=next(i for i in entries if pathlib.PurePosixPath(i.filename).name.startswith('AP_') and i.filename.endswith(('.tar.md5','.tar')))
+              with z.open(ap) as src, tarfile.open(fileobj=src,mode='r|*') as tar:
+                  for m in tar:
+                      if m.name==result['super_member']:
+                          f=tar.extractfile(m)
+                          stream=lz4.frame.open(f,'rb') if m.name.endswith('.lz4') else f
+                          result['logical_partitions']=lp(prefix(stream))
+                          break
+          if not result['logical_partitions'].get('partitions'): raise RuntimeError('LP partition inventory missing')
+          pathlib.Path('report/audit.json').write_text(json.dumps(result,indent=2))
+          print(json.dumps(result['logical_partitions'],indent=2))
+          PY
+      - name: Save report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUNA61-R1-${{ matrix.id }}-NOT-FLASHABLE
+          path: report/
+          if-no-files-found: warn
+          retention-days: 5
+  compare:
+    needs: audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: LUNA61-R1-*-NOT-FLASHABLE
+          path: reports
+      - name: Compare inventories
+        run: |
+          python3 - <<'PY'
+          import json,pathlib
+          a,b=[json.loads(next(pathlib.Path('reports').glob('*-'+x+'-*/audit.json')).read_text()) for x in ('a14','a15')]
+          report={'flashable':False,'status':'INVENTORY_ONLY','next_gate':'Extract filesystems and compare HAL, VINTF, SELinux, kernel/module ABI and AVB before any build','images':{},'partitions':{}}
+          for key in sorted(a['images'].keys()|b['images'].keys()):
+              x=a['images'].get(key); y=b['images'].get(key)
+              report['images'][key]={'android14':x,'android15':y,'stored_bytes_identical':bool(x and y and x['stored_sha256']==y['stored_sha256'])}
+          for key in sorted(a['logical_partitions']['partitions'].keys()|b['logical_partitions']['partitions'].keys()):
+              report['partitions'][key]={'android14':a['logical_partitions']['partitions'].get(key),'android15':b['logical_partitions']['partitions'].get(key)}
+          pathlib.Path('comparison.json').write_text(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LUNA61-R1-COMPARISON-NOT-FLASHABLE
+          path: |
+            reports/
+            comparison.json
+          retention-days: 5
