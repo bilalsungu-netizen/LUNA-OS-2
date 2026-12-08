@@ -1,0 +1,237 @@
+name: LUNA R585 NFC explanation overlay R1
+run-name: LUNA R585 NFC UI repair R1 / no ROM build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  overlay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Build signed resource-only NFC UI repair candidate
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/luna-r585-nfc-overlay"
+          mkdir -p "$out"
+          work="$RUNNER_TEMP/luna-r585-nfc-overlay-work"
+          mkdir -p "$work"
+          cd "$work"
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          bt="$sdk/build-tools/36.0.0"
+          if [[ ! -x "$bt/apksigner" || ! -x "$bt/aapt2" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'build-tools;36.0.0'
+          fi
+          test -x "$bt/dexdump"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lz4 e2fsprogs
+          python3 -c 'import shutil; n=shutil.disk_usage(".").free; print("free GiB",n/2**30); assert n>=30*2**30,"Need 30 GiB free for NFC overlay candidate"'
+          git init engine
+          git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+          git -C engine fetch --depth 1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+          git -C engine checkout --detach FETCH_HEAD
+          test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+          cp engine/LICENSE "$out/engine-LICENSE.txt"
+          chmod +x engine/prebuilts/samloader/samloader engine/prebuilts/android-tools/{lpdump,lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+          cat > extract.py <<'PY_EXTRACT'
+          import sys, zipfile, tarfile, shutil
+          from pathlib import Path
+          fw,out=map(Path,sys.argv[1:3]); build=sys.argv[3]
+          with zipfile.ZipFile(fw) as z:
+              aps=[i for i in z.infolist() if Path(i.filename).name.startswith('AP_'+build) and i.filename.endswith(('.tar','.tar.md5'))]
+              if len(aps)!=1: raise RuntimeError('Unique exact firmware AP missing')
+              found=0
+              with z.open(aps[0]) as f,tarfile.open(fileobj=f,mode='r|*') as t:
+                  for m in t:
+                      if m.isfile() and Path(m.name).name=='super.img.lz4':
+                          if found: raise RuntimeError('Duplicate super image')
+                          with t.extractfile(m) as src,out.open('xb') as dst:shutil.copyfileobj(src,dst,8*1024**2)
+                          if out.stat().st_size!=m.size:raise RuntimeError('Truncated image')
+                          found+=1
+              if found!=1:raise RuntimeError('Firmware compressed super missing')
+          PY_EXTRACT
+          label=donor
+          model=SM-A166B; build=A166BXXUAEZJ5; version=A166BXXUAEZJ5/A166BOXMAEZJ5/A166BXXUAEZJ5/A166BXXUAEZJ5
+          mkdir "$out/$label"
+          engine/prebuilts/samloader/samloader download --model "$model" --region TUR --version "$version" -o firmware.zip
+          python3 extract.py firmware.zip super.img.lz4 "$build"
+          rm firmware.zip
+          lz4 -d super.img.lz4 super.img
+          rm super.img.lz4
+          if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then
+            engine/prebuilts/android-tools/simg2img super.img super.raw
+            rm super.img
+            mv super.raw super.img
+          fi
+          sha256sum super.img > "$out/$label/super-sha256.txt"
+          engine/prebuilts/android-tools/lpdump super.img > "$out/$label/lpdump.txt"
+          mkdir parts tree
+          engine/prebuilts/android-tools/lpunpack super.img parts
+          rm super.img
+          mapfile -t systems < <(find parts -maxdepth 1 -type f -regextype posix-extended -regex '.*/system(_[ab])?\.img' -size +4096c)
+          [[ ${#systems[@]} == 1 ]] || { echo 'Unique system partition missing'; exit 1; }
+          part="${systems[0]}"
+          find parts -maxdepth 1 -type f ! -name "$(basename "$part")" -delete
+          magic=$(od -An -tx1 -j1024 -N4 "$part" | tr -d ' \n')
+          if [[ "$magic" == e2e1f5e0 ]]; then
+            engine/prebuilts/erofs-utils/fsck.erofs --extract=tree "$part"
+          elif [[ $(od -An -tx1 -j1080 -N2 "$part" | tr -d ' \n') == 53ef ]]; then
+            debugfs -R 'rdump / tree' "$part"
+          else
+            echo 'Unknown filesystem'; exit 1
+          fi
+          cat > build_overlay.py <<'PY_OVERLAY'
+          import hashlib,json,re,subprocess,sys,zipfile,xml.etree.ElementTree as E,copy,os,tempfile,secrets
+          from pathlib import Path
+          A='{http://schemas.android.com/apk/res/android}'
+          AUTO='{http://schemas.android.com/apk/res-auto}'
+          TARGET='com.android.settings'
+          NS='http://schemas.android.com/apk/prv/res/'+TARGET
+          E.register_namespace('android',A[1:-1]); E.register_namespace('settings',NS)
+          IDS=['0x7f180226','0x7f180227']
+          EXPECTED='322770bc111c188246599768063bdf3e2f623716ed305007f47bf14c6a3facda'
+          CERT='34df0e7a9f1cf1892e45c056b4973cd81ccf148a4050d11aea4ac5a65f900a42'
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def remove_card(root):
+              hits=[(p,c) for p in root.iter() for c in p if c.get(A+'key')=='nfc_explain' or c.get(AUTO+'key')=='nfc_explain']
+              if len(hits)!=1:raise ValueError('Expected exactly one nfc_explain card')
+              parent,card=hits[0]
+              if not card.tag.endswith('LayoutPreference'):raise ValueError('Unexpected NFC card class: '+card.tag)
+              keys=[e.get(A+'key') or e.get(AUTO+'key') for e in root.iter() if e is not card]
+              if 'nfc_main_switch_layout_preference' not in keys:raise ValueError('NFC main switch missing')
+              parent.remove(card)
+              return root
+          def qualify(root):
+              # Original target references must remain references to Settings, not to the overlay package.
+              for elem in root.iter():
+                  for k,v in list(elem.attrib.items()):
+                      if k.startswith(AUTO):
+                          del elem.attrib[k]; k='{'+NS+'}'+k.split('}',1)[1]
+                      if re.fullmatch(r'[@?]\+?[\w.]+/[\w.]+',v):
+                          prefix=v[0]; body=v[1:].lstrip('+'); v=prefix+'*'+TARGET+':'+body
+                      elif re.match(r'^[@?](?:0x)?[0-9a-fA-F]{8}$',v):
+                          raise ValueError('Unresolved numeric resource: '+v)
+                      elem.set(k,v)
+              return root
+          def verify_compiled_keys(text):
+              # aapt2 xmltree emits the resolved android:key as a quoted value.
+              # Match the complete value, never a substring of empty_nfc_explain.
+              keys=re.findall(r'^\s*A: http://schemas\.android\.com/apk/res/android:key(?:\(0x[0-9a-fA-F]+\))?="([^"]+)"',text,re.M)
+              if not keys:raise ValueError('No Android preference keys in compiled XML')
+              if 'nfc_explain' in keys:raise ValueError('Unexpected NFC explanation card remains')
+              if keys.count('nfc_main_switch_layout_preference')!=1:raise ValueError('Expected exactly one NFC main switch')
+              return keys
+          def selftest():
+              fixture='        A: http://schemas.android.com/apk/res/android:key(0x010101e8)="empty_nfc_explain" (Raw: "empty_nfc_explain")\n        A: http://schemas.android.com/apk/res/android:key(0x010101e8)="nfc_main_switch_layout_preference" (Raw: "nfc_main_switch_layout_preference")\n'
+              assert 'empty_nfc_explain' in verify_compiled_keys(fixture)
+              for bad in (fixture.replace('empty_nfc_explain','nfc_explain'),fixture.replace('nfc_main_switch_layout_preference','other'), ''):
+                  try:verify_compiled_keys(bad)
+                  except ValueError:pass
+                  else:raise AssertionError('Invalid compiled NFC keys accepted')
+              root=E.fromstring('<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto"><com.android.settingslib.widget.LayoutPreference android:key="nfc_explain" app:layout="@layout/explain"/><com.android.settingslib.widget.LayoutPreference android:key="nfc_main_switch_layout_preference" app:layout="@layout/switch"/><Preference android:key="pay" android:title="@string/pay"/></PreferenceScreen>')
+              after=qualify(remove_card(root))
+              assert len(after)==2 and after[0].get('{'+NS+'}layout')=='@*com.android.settings:layout/switch'
+              assert after[1].get(A+'title')=='@*com.android.settings:string/pay'
+              try:remove_card(after)
+              except ValueError:pass
+              else:raise AssertionError('Missing card accepted')
+              print('Synthetic XML removal and reference preservation PASS')
+          if __name__=='__main__' and len(sys.argv)==2 and sys.argv[1]=='--selftest':selftest();sys.exit(0)
+          root,out,bt,engine=map(Path,sys.argv[1:5]); out.mkdir(parents=True,exist_ok=True)
+          report={'status':'BLOCKED','flashable':False,'runtime_verified':False,'target_modified':False,'scope':'NFC Settings explanation card only; independent antenna guide dialog and NFC hardware are not fixed'}
+          def run(args,name):
+              p=subprocess.run([str(a) for a in args],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace')
+              (out/name).write_text(p.stdout)
+              if p.returncode:raise RuntimeError(name+' failed: '+p.stdout[-1000:])
+              return p.stdout
+          try:
+              selftest()
+              hits=list(root.rglob('SecSettings.apk')); assert len(hits)==1
+              apk=hits[0]; assert sha(apk)==EXPECTED,'Exact A16 Settings hash differs'
+              report['target_sha256']=sha(apk)
+              sig=run([bt/'apksigner','verify','--print-certs',apk],'target-signature.txt')
+              assert CERT in sig,'Samsung signer mismatch'
+              assert "name='com.android.settings'" in run([bt/'aapt2','dump','badging',apk],'target-badging.txt')
+              resources=run([bt/'aapt2','dump','resources',apk],'target-resources.full.txt')
+              names={}
+              for line in resources.splitlines():
+                  m=re.search(r'\bresource\s+(0x[0-9a-fA-F]+)\s+(?:[\w.]+:)?(xml/[\w.]+)',line)
+                  if m and m[1].lower() in IDS:names[m[1].lower()]=m[2].split('/')[1]
+              assert set(names)==set(IDS) and len(set(names.values()))==2,'NFC preference resource IDs missing'
+              report['resources']=names
+              policy=run([bt/'aapt2','dump','overlayable',apk],'target-overlayable.txt')
+              # AOSP preinstalled overlay policy permits a preinstalled overlay for targets without any overlayable declaration.
+              # If an explicit policy is present, stop rather than guess its group or bypass it.
+              if policy.strip():
+                  raise RuntimeError('Explicit or nonempty overlayable policy: requires policy-specific review; no APK produced')
+              report['policy']='No overlayable declarations printed; candidate is for preinstalled product overlay only, device idmap approval still required'
+              fw=list(root.rglob('framework-res.apk')); assert len(fw)==1,'Unique framework-res not found'
+              tools=list(engine.rglob('apktool.jar'));assert len(tools)==1,'APKtool not found uniquely'
+              work=Path.cwd()/'rro-work';work.mkdir(); fwd=work/'framework';fwd.mkdir()
+              run(['java','-jar',tools[0],'if','-p',fwd,fw[0]],'framework-install.txt')
+              # Include Samsung framework resources when available and needed by original layouts.
+              for name in ('twframework-res.apk','semframework-res.apk'):
+                  fs=list(root.rglob(name)); assert len(fs)<=1
+                  if fs:run(['java','-jar',tools[0],'if','-p',fwd,fs[0]],name+'-install.txt')
+              dec=work/'decoded';run(['java','-jar',tools[0],'d','-f','-s','-p',fwd,'-o',dec,apk],'decode.txt')
+              res=work/'overlay'/'res'; (res/'xml').mkdir(parents=True)
+              mapping=E.Element('overlay'); count=0; changes=[]
+              for name in sorted(names.values()):
+                  variants=sorted((dec/'res').glob('xml*/'+name+'.xml'))
+                  assert variants and any(x.parent.name=='xml' for x in variants),'Missing default NFC XML: '+name
+                  for source in variants:
+                      before=E.parse(source).getroot(); after=remove_card(copy.deepcopy(before))
+                      dst=res/source.parent.name/('luna_'+name+'.xml');dst.parent.mkdir(exist_ok=True)
+                      qualify(after); E.ElementTree(after).write(dst,encoding='utf-8',xml_declaration=True)
+                      changes.append({'target':name,'variant':source.parent.name,'removed':'nfc_explain','source_sha256':sha(source),'replacement_source_sha256':sha(dst)})
+                      count+=1
+                  E.SubElement(mapping,'item',{'target':'xml/'+name,'value':'@xml/luna_'+name})
+              E.ElementTree(mapping).write(res/'xml'/'overlays.xml',encoding='utf-8',xml_declaration=True)
+              report['changes']=changes
+              manifest=work/'overlay'/'AndroidManifest.xml'
+              manifest.write_text('<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.lunaos.m14.nfcguideoverlay" android:versionCode="1" android:versionName="1.0"><uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36"/><application android:hasCode="false" android:label="LUNA NFC guide overlay"/><overlay android:targetPackage="com.android.settings" android:resourcesMap="@xml/overlays" android:isStatic="true" android:priority="1"/></manifest>')
+              compiled=work/'compiled.zip'; raw=work/'unsigned.apk'; aligned=work/'aligned.apk'; candidate=work/'candidate.apk'
+              run([bt/'aapt2','compile','--dir',res,'-o',compiled],'compile.txt')
+              # Keep the overlay's own build-time package ID distinct from the target 0x7f.
+              run([bt/'aapt2','link','--manifest',manifest,'-I',fw[0],'-I',apk,'--package-id','0x7e','--allow-reserved-package-id','--no-resource-deduping','--no-resource-removal','-o',raw,compiled],'link.txt')
+              run([bt/'zipalign','-f','4',raw,aligned],'align.txt')
+              env=dict(os.environ,LUNA_NFC_KEYPASS=secrets.token_hex(24));ks=work/'local.p12'
+              subprocess.run(['keytool','-genkeypair','-storetype','PKCS12','-keystore',str(ks),'-alias','luna-nfc-rro','-keyalg','RSA','-keysize','2048','-validity','3650','-dname','CN=LUNA NFC resource overlay','-storepass:env','LUNA_NFC_KEYPASS','-keypass:env','LUNA_NFC_KEYPASS'],env=env,check=True,stdout=subprocess.DEVNULL)
+              subprocess.run([str(bt/'apksigner'),'sign','--ks',str(ks),'--ks-key-alias','luna-nfc-rro','--ks-pass','env:LUNA_NFC_KEYPASS','--key-pass','env:LUNA_NFC_KEYPASS','--out',str(candidate),str(aligned)],env=env,check=True)
+              run([bt/'apksigner','verify','--verbose','--print-certs',candidate],'overlay-signature.txt')
+              run([bt/'zipalign','-c','4',candidate],'overlay-alignment.txt')
+              run([bt/'aapt2','dump','xmltree',candidate,'--file','AndroidManifest.xml'],'overlay-manifest.txt')
+              with zipfile.ZipFile(candidate) as z:
+                  assert not any(re.fullmatch(r'classes\d*\.dex',n) or n.startswith('lib/') for n in z.namelist())
+                  for x in changes:
+                      p='res/'+x['variant']+'/luna_'+x['target']+'.xml'
+                      # AAPT can normalize directory qualifiers; if path differs, stop rather than assume.
+                      assert p in z.namelist(),p
+                      text=run([bt/'aapt2','dump','xmltree',candidate,'--file',p],x['variant']+'-'+x['target']+'.txt')
+                      x['compiled_preference_keys']=verify_compiled_keys(text)
+              assert sha(apk)==EXPECTED
+              # Keep signed candidate as evidence only. Never publish a flashable installer.
+              import shutil
+              shutil.copyfile(candidate,out/'LunaNfcGuideOverlay-CANDIDATE.apk')
+              report.update(status='SIGNED_RRO_CANDIDATE_NOT_RUNTIME_VERIFIED',candidate_sha256=sha(candidate),candidate_size=candidate.stat().st_size)
+          except Exception as e:
+              report['error']=repr(e);raise
+          finally:
+              (out/'overlay-result.json').write_text(json.dumps(report,indent=2)+'\n')
+              full=out/'target-resources.full.txt'
+              if full.exists():full.unlink()
+          PY_OVERLAY
+          python3 -m py_compile build_overlay.py
+          python3 build_overlay.py --selftest
+          python3 build_overlay.py "$PWD/tree" "$out/donor" "$bt" "$PWD/engine"
+      - name: Upload candidate and diagnostics (not flashable)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUNA-R585-NFC-OVERLAY-R1-NOT-FLASHABLE
+          path: luna-r585-nfc-overlay/
+          retention-days: 1
+          if-no-files-found: warn
