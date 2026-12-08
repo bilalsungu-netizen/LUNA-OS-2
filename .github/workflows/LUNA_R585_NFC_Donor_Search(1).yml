@@ -1,0 +1,206 @@
+name: LUNA R585 NFC donor search (NOT FLASHABLE)
+run-name: LUNA R585 NFC donor search / no ROM build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - model: SM-A176B
+            region: EGY
+            build: A176BXXU8DZJ5
+            csc: A176BOJM8DZJ5
+          - model: SM-A156B
+            region: EUX
+            build: A156BXXUBFZJC
+            csc: A156BOXMBFZJC
+    env:
+      MODEL: ${{ matrix.model }}
+      REGION: ${{ matrix.region }}
+      BUILD: ${{ matrix.build }}
+      CSC: ${{ matrix.csc }}
+    steps:
+      - name: Find signed Android 17 Settings with M14 antenna compatibility
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/luna-r585-nfc-source"
+          mkdir -p "$out"
+          work="$RUNNER_TEMP/luna-r585-nfc-work"
+          mkdir -p "$work"
+          cd "$work"
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          bt="$sdk/build-tools/36.0.0"
+          if [[ ! -x "$bt/apksigner" || ! -x "$bt/aapt2" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'build-tools;36.0.0'
+          fi
+          test -x "$bt/dexdump"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lz4 e2fsprogs
+          python3 -c 'import shutil; n=shutil.disk_usage(".").free; print("free GiB",n/2**30); assert n>=30*2**30,"Need 30 GiB free for exact NFC source"'
+          git init engine
+          git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+          git -C engine fetch --depth 1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+          git -C engine checkout --detach FETCH_HEAD
+          test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+          cp engine/LICENSE "$out/engine-LICENSE.txt"
+          chmod +x engine/prebuilts/samloader/samloader engine/prebuilts/android-tools/{lpdump,lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+          cat > extract.py <<'PY_EXTRACT'
+          import sys, zipfile, tarfile, shutil
+          from pathlib import Path
+          fw,out=map(Path,sys.argv[1:3]); build=sys.argv[3]
+          with zipfile.ZipFile(fw) as z:
+              aps=[i for i in z.infolist() if Path(i.filename).name.startswith('AP_'+build) and i.filename.endswith(('.tar','.tar.md5'))]
+              if len(aps)!=1: raise RuntimeError('Unique exact firmware AP missing')
+              found=0
+              with z.open(aps[0]) as f,tarfile.open(fileobj=f,mode='r|*') as t:
+                  for m in t:
+                      if m.isfile() and Path(m.name).name=='super.img.lz4':
+                          if found: raise RuntimeError('Duplicate super image')
+                          with t.extractfile(m) as src,out.open('xb') as dst:shutil.copyfileobj(src,dst,8*1024**2)
+                          if out.stat().st_size!=m.size:raise RuntimeError('Truncated image')
+                          found+=1
+              if found!=1:raise RuntimeError('Firmware compressed super missing')
+          PY_EXTRACT
+          cat > audit.py <<'PY_AUDIT'
+          import hashlib,json,re,subprocess,sys,zipfile
+          from pathlib import Path
+          from collections import deque
+          root,out,bt=map(Path,sys.argv[1:4]); label=sys.argv[4]
+          out.mkdir(parents=True,exist_ok=True)
+          key=b'SEC_PRODUCT_FEATURE_NFC_CONFIG_ANTENNA_POSITION'
+          prop=b'ro.vendor.nfc.info.antpos'
+          cls=b'Lcom/samsung/android/settings/nfc/NfcSettings;'
+          expected='322770bc111c188246599768063bdf3e2f623716ed305007f47bf14c6a3facda'
+          sha=lambda p:hashlib.file_digest(p.open('rb'),'sha256').hexdigest()
+          report={'source':label,'flashable':False,'apk_modified':False,'runtime_verified':False,'status':'STARTED'}
+          def save(): (out/'report.json').write_text(json.dumps(report,indent=2)+'\n')
+          def run(name,args):
+              with (out/name).open('w') as f:
+                  subprocess.run([str(a) for a in args],stdout=f,stderr=subprocess.STDOUT,check=True)
+          try:
+              hits=[p for p in root.rglob('SecSettings.apk') if p.is_file() and not p.is_symlink()]
+              if len(hits)!=1:raise RuntimeError('Unique SecSettings.apk missing: '+str(len(hits)))
+              apk=hits[0];report['apk_sha256']=sha(apk)
+              if report['apk_sha256']==expected:raise RuntimeError('Same incompatible A16 Settings APK')
+              run('signature.txt',[bt/'apksigner','verify','--verbose','--print-certs',apk])
+              report['certificates']=re.findall(r'Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F]{64})',(out/'signature.txt').read_text())
+              if report['certificates']!=['34df0e7a9f1cf1892e45c056b4973cd81ccf148a4050d11aea4ac5a65f900a42']:raise RuntimeError('Samsung certificate mismatch')
+              run('badging.txt',[bt/'aapt2','dump','badging',apk])
+              if "targetSdkVersion:'37'" not in (out/'badging.txt').read_text():raise RuntimeError('Android 17 target SDK not verified')
+              if "name='com.android.settings'" not in (out/'badging.txt').read_text():raise RuntimeError('Settings package mismatch')
+              report['xml_hits']=[]
+              for p in root.rglob('*.xml'):
+                  if p.is_symlink() or not p.is_file() or p.stat().st_size>16*1024**2:continue
+                  b=p.read_bytes()
+                  if key in b or prop in b:report['xml_hits'].append({'file':str(p.relative_to(root)),'feature_count':b.count(key),'property_count':b.count(prop)})
+              report['dex'] = []
+              with zipfile.ZipFile(apk) as z:
+                  for member in z.infolist():
+                      if not re.fullmatch(r'classes\d*\.dex',member.filename):continue
+                      b=z.read(member)
+                      if not any(x in b for x in (key,prop,cls)):continue
+                      name=member.filename;entry={'name':name,'sha256':hashlib.sha256(b).hexdigest(),'feature_count':b.count(key),'property_count':b.count(prop),'class_string_count':b.count(cls)}
+                      report['dex'].append(entry)
+                      p=Path(name);p.write_bytes(b); del b
+                      target=out/(name+'.nfc-code.txt')
+                      # dexdump is an Android SDK tool. Stream output, keep the NFC class and context around feature/property use.
+                      n=0; limit=600000; ring=deque(maxlen=40); tail=0; active=False; klass=''; last=-1
+                      with target.open('w') as f, (out/(name+'.stderr.txt')).open('w') as err:
+                          proc=subprocess.Popen([str(bt/'dexdump'),'-d',str(p)],stdout=subprocess.PIPE,stderr=err,text=True,errors='replace')
+                          for i,line in enumerate(proc.stdout):
+                              m=re.search(r"Class descriptor\s*:\s*'([^']+)'",line)
+                              if m:klass=m[1];active=klass.startswith('Lcom/samsung/android/settings/nfc/NfcSettings')
+                              hit=any(x.decode() in line for x in (key,prop)) or 'populateViewForOrientation' in line
+                              if hit and n<limit:
+                                  if i>last+1:f.write('\n--- context in '+klass+' ---\n')
+                                  for j,old in ring:
+                                      if j>last and n<limit:f.write(old);n+=len(old);last=j
+                                  tail=40
+                              if (active or tail>0 or hit) and i>last and n<limit:
+                                  f.write(line);n+=len(line);last=i
+                              if tail:tail-=1
+                              ring.append((i,line))
+                          rc=proc.wait()
+                          if rc:raise RuntimeError('dexdump failed: '+name)
+                      p.unlink();entry['retained_disassembly_chars']=n;entry['truncated']=n>=limit
+              if not report['dex']:raise RuntimeError('No NFC-related DEX found')
+              # Resources: keep NFC/antenna identifiers and nearby entries; this is evidence, not overlayability proof.
+              with (out/'nfc-resources.txt').open('w') as f,(out/'resources-stderr.txt').open('w') as err:
+                  proc=subprocess.Popen([str(bt/'aapt2'),'dump','resources',str(apk)],stdout=subprocess.PIPE,stderr=err,text=True,errors='replace')
+                  tail=0;count=0
+                  for line in proc.stdout:
+                      if re.search(r'nfc.*(?:ant|position|location)|(?:ant|position|location).*nfc|antenna',line,re.I):tail=5
+                      if tail and count<20000:f.write(line);count+=1;tail-=1
+                  if proc.wait():raise RuntimeError('Resource dump failed')
+              report['status']='SOURCE_DISASSEMBLY_READY_NOT_A_FIX'
+          except Exception as e:
+              report['status']='BLOCKED';report['error']=str(e);raise
+          finally:save()
+          PY_AUDIT
+          python3 -m py_compile extract.py audit.py
+          for label in "$MODEL"; do
+            model="$MODEL"; build="$BUILD"; version="$BUILD/$CSC/$BUILD/$BUILD"
+            mkdir "$out/$label"
+            engine/prebuilts/samloader/samloader download --model "$model" --region "$REGION" --version "$version" -o firmware.zip
+            python3 extract.py firmware.zip super.img.lz4 "$build"
+            rm firmware.zip
+            lz4 -d super.img.lz4 super.img
+            rm super.img.lz4
+            if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then
+              engine/prebuilts/android-tools/simg2img super.img super.raw
+              rm super.img
+              mv super.raw super.img
+            fi
+            sha256sum super.img > "$out/$label/super-sha256.txt"
+            engine/prebuilts/android-tools/lpdump super.img > "$out/$label/lpdump.txt"
+            mkdir parts tree
+            engine/prebuilts/android-tools/lpunpack super.img parts
+            rm super.img
+            mapfile -t systems < <(find parts -maxdepth 1 -type f -regextype posix-extended -regex '.*/system(_[ab])?\.img' -size +4096c)
+            [[ ${#systems[@]} == 1 ]] || { echo 'Unique system partition missing'; exit 1; }
+            part="${systems[0]}"
+            find parts -maxdepth 1 -type f ! -name "$(basename "$part")" -delete
+            magic=$(od -An -tx1 -j1024 -N4 "$part" | tr -d ' \n')
+            if [[ "$magic" == e2e1f5e0 ]]; then
+              engine/prebuilts/erofs-utils/fsck.erofs --extract=tree "$part"
+            elif [[ $(od -An -tx1 -j1080 -N2 "$part" | tr -d ' \n') == 53ef ]]; then
+              debugfs -R 'rdump / tree' "$part"
+            else
+              echo 'Unknown filesystem'; exit 1
+            fi
+            python3 audit.py tree "$out/$label" "$bt" "$label"
+            rm -rf tree parts
+          done
+          python3 - "$out/$MODEL" <<'PY_COMPARE'
+          import json,re,sys
+          from pathlib import Path
+          p=Path(sys.argv[1]); r=json.loads((p/'report.json').read_text())
+          code='\n'.join(x.read_text() for x in p.glob('*.nfc-code.txt'))
+          # A literal 2 immediately parsed as integer before the antenna property read.
+          # This is only a static candidate screen, not a whole-Settings compatibility test.
+          rx=r'const-string(?:/jumbo)? [^\n]*"(-?\d+)"[^\n]*\n(?:[^\n]*\n){0,5}[^\n]*"ro\.vendor\.nfc\.info\.antpos"'
+          values=re.findall(rx,code)
+          r['antenna_literals_near_property']=values
+          r['static_candidate']=len(values)>=2 and all(x=='2' for x in values)
+          r['status']='STATIC_CANDIDATE_REQUIRES_ABI_REVIEW' if r['static_candidate'] else 'NO_CONFIRMED_MATCH_MANUAL_REVIEW'
+          r['next']='Check both methods, enum/resources, framework dependencies and manifest against R2 before any APK replacement. No device writing.'
+          (p/'candidate.json').write_text(json.dumps(r,indent=2)+'\n')
+          print(json.dumps(r,indent=2))
+          PY_COMPARE
+      - name: Upload NFC source evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUNA-R585-NFC-${{ matrix.model }}-CANDIDATE-NOT-FLASHABLE
+          path: luna-r585-nfc-source/
+          retention-days: 1
+          if-no-files-found: warn
