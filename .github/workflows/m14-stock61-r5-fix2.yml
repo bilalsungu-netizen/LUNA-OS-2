@@ -1,0 +1,649 @@
+name: M14 Stock 6.1 R5 - guarded FIX2 experimental ZIP
+on:
+  workflow_dispatch:
+    inputs:
+      otatools_url:
+        description: 'Override verified tool archive URL if expired'
+        type: string
+        required: false
+        default: 'https://ci.android.com/builds/submitted/16968706/aosp_cf_arm64_only_phone-userdebug/latest/raw/otatools.zip'
+      otatools_sha256:
+        description: 'Override SHA256 only with independently verified replacement archive'
+        type: string
+        required: false
+        default: '7d76d1c144c1cbe86fe920f1a64c59a964322f609de2d96b2e9cb4739c95f45d'
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      FIX2_URL: ${{ secrets.FIX2_SOURCE_URL }}
+      FIX2_SHA: ${{ vars.FIX2_SOURCE_SHA256 }}
+      GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+      A14_URL: ${{ secrets.LUNA61_A14_URL }}
+      A15_URL: ${{ secrets.LUNA61_A15_URL }}
+      OTATOOLS_URL: ${{ secrets.LUNA61_OTATOOLS_URL || inputs.otatools_url }}
+      OTATOOLS_SHA: ${{ vars.LUNA61_OTATOOLS_SHA256 || inputs.otatools_sha256 }}
+    steps:
+      - name: Verify FIX2 engine and GoFile access prerequisites before firmware downloads
+        run: |
+          set -euo pipefail
+          mkdir -p report/gates /tmp/fix2-stage
+          if [ -z "$GOFILE_TOKEN" ]; then
+            echo 'BLOCKED: GOFILE_TOKEN secret missing. No large ROM downloads started.' | tee report/gates/R5-preflight.txt
+            exit 1
+          fi
+          if [ -n "$FIX2_URL" ]; then
+            [[ "$FIX2_URL" == https://* && "$FIX2_SHA" =~ ^[a-fA-F0-9]{64}$ ]]
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --output /tmp/fix2-stage/source.zip "$FIX2_URL"
+            printf '%s  %s\n' "$FIX2_SHA" /tmp/fix2-stage/source.zip | sha256sum -c -
+          else
+            git init /tmp/fix2-stage/upstream
+            git -C /tmp/fix2-stage/upstream remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+            git -C /tmp/fix2-stage/upstream fetch --depth 1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+            git -C /tmp/fix2-stage/upstream checkout --detach FETCH_HEAD
+            test "$(git -C /tmp/fix2-stage/upstream rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+          fi
+          python3 - <<'PY_ENGINE'
+          import pathlib, zipfile, hashlib, stat, json, subprocess
+          P=pathlib.Path; stage=P('/tmp/fix2-stage'); wanted='0319372d11058ffc14bc5f38b412f56ced2784f8abb62a79d04c75705a48cfd7'
+          core='META-INF/zbin/core'; binary='META-INF/com/google/android/update-binary'; script='META-INF/com/google/android/updater-script'
+          def digest(b): return hashlib.sha256(b).hexdigest()
+          def allowed(n):
+              # Only recovery tooling, never a root manager, module, ROM image or arbitrary addon.
+              return n.startswith('META-INF/zbin/') or n in {binary,'META-INF/addons/extra.zip','META-INF/addons/info.txt','META-INF/addons/reboot'}
+          def validate(data):
+              if core not in data or binary not in data or digest(data[core][0])!=wanted: return False
+              if not data[binary][0]: return False
+              return True
+          def safe_name(n):
+              q=pathlib.PurePosixPath(n)
+              return not q.is_absolute() and '..' not in q.parts and '\\' not in n
+          candidates=[]
+          def inspect_zip(p):
+              try:
+                  with zipfile.ZipFile(p) as z:
+                      names=z.namelist()
+                      if len(names)!=len(set(names)) or core not in names or binary not in names: return
+                      if z.getinfo(core).file_size>32*1024**2 or digest(z.read(core))!=wanted: return
+                      data={}
+                      for i in z.infolist():
+                          if i.is_dir() or not allowed(i.filename): continue
+                          if not safe_name(i.filename) or stat.S_ISLNK(i.external_attr>>16) or i.file_size>128*1024**2: raise ValueError('unsafe installer entry')
+                          data[i.filename]=(z.read(i),i.external_attr>>16 or 0o100644)
+                      if validate(data): candidates.append((str(p),data))
+              except (zipfile.BadZipFile,KeyError): return
+          if (stage/'source.zip').exists(): inspect_zip(stage/'source.zip')
+          else:
+              root=stage/'upstream'
+              for p in root.rglob('core'):
+                  if p.is_symlink() or not p.is_file() or p.parts[-3:]!=('META-INF','zbin','core'): continue
+                  if digest(p.read_bytes())!=wanted: continue
+                  prefix=p.parents[2]; data={}
+                  for f in (prefix/'META-INF').rglob('*'):
+                      n=f.relative_to(prefix).as_posix()
+                      if allowed(n) and f.is_file() and not f.is_symlink() and f.stat().st_size<=128*1024**2: data[n]=(f.read_bytes(),f.stat().st_mode)
+                  if validate(data): candidates.append((str(prefix),data))
+              for p in root.rglob('*.zip'):
+                  if p.is_file() and not p.is_symlink(): inspect_zip(p)
+          if not candidates: raise SystemExit('BLOCKED: exact FIX2 core not available; supply original trusted FIX2 ZIP via FIX2_SOURCE_URL and FIX2_SOURCE_SHA256; no firmware downloaded')
+          def fingerprint(data): return {n:digest(b) for n,(b,m) in data.items()}
+          first=candidates[0][1]; fp=fingerprint(first)
+          if any(fingerprint(data)!=fp for _,data in candidates): raise SystemExit('BLOCKED: multiple different FIX2 engine trees; select a verified source archive')
+          target=stage/'verified-meta.zip'
+          with zipfile.ZipFile(target,'x',compression=zipfile.ZIP_DEFLATED) as z:
+              for n,(b,m) in sorted(first.items()):
+                  i=zipfile.ZipInfo(n);i.create_system=3;i.external_attr=(0o100000 | (m&0o777) | (0o755 if n==binary else 0))<<16;z.writestr(i,b)
+          license=stage/'upstream/LICENSE'
+          if license.is_file(): (stage/'UPSTREAM-LICENSE.txt').write_bytes(license.read_bytes())
+          (P('report/gates')/'R5-engine.json').write_text(json.dumps({'status':'FIX2_CORE_MATCH','core_sha256':wanted,'files':fp,'source_kind':'provided_verified_zip' if (stage/'source.zip').exists() else 'pinned_upstream_commit','scope':'Only core matches prior device-tested engine hash; wrapper and full recovery runtime are not independently device validated'},indent=2))
+          print('FIX2 core SHA256 matches earlier tested engine; recovery execution still untested')
+          PY_ENGINE
+      - name: Prepare tools
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo apt-get update -qq
+          sudo apt-get install -y kmod erofs-utils secilc binutils lz4
+          mkdir -p report work
+          df -h .
+          python3 -m venv .venv
+          .venv/bin/pip install lz4
+          df -h .
+      - name: Verify host tools BEFORE firmware downloads
+        run: |
+          set -euo pipefail
+          mkdir -p report/gates
+          if [[ "$OTATOOLS_URL" != https://* || ! "$OTATOOLS_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo 'BLOCKED: configure a trusted HTTPS otatools.zip URL and independently verified SHA256.' | tee report/gates/tool-preflight.txt
+            exit 1
+          fi
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --output /tmp/luna-otatools.zip "$OTATOOLS_URL"
+          printf '%s  %s\n' "$OTATOOLS_SHA" /tmp/luna-otatools.zip | sha256sum -c - | tee report/gates/tool-preflight.txt
+          mkdir -p "$PWD/otatools"
+          unzip -q /tmp/luna-otatools.zip -d "$PWD/otatools"
+          test -f "$PWD/otatools/bin/checkvintf"
+          test -f "$PWD/otatools/bin/avbtool"
+          chmod +x "$PWD/otatools/bin/checkvintf" "$PWD/otatools/bin/avbtool"
+          export PATH="$PWD/otatools/bin:$PATH"
+          export LD_LIBRARY_PATH="$PWD/otatools/lib64:$PWD/otatools/lib"
+          checkvintf --help > report/gates/checkvintf-help.txt 2>&1 || true
+          grep -q -- '--check-compat' report/gates/checkvintf-help.txt
+          avbtool version | tee -a report/gates/tool-preflight.txt
+          printf '%s\n' "$PWD/otatools/bin" >> "$GITHUB_PATH"
+          printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+          printf 'LUNA_TOOL_ROOT=%s\n' "$PWD/otatools" >> "$GITHUB_ENV"
+          test -x "$PWD/otatools/bin/lpmake"
+          test -x "$PWD/otatools/bin/simg2img"
+          df -h .
+      - name: Collect both verified stock firmware inputs locally
+        run: |
+          set -euo pipefail
+          mkdir -p report snapshots
+          cat > /tmp/luna61-download.sh <<'DOWNLOAD'
+          set -euo pipefail
+          if [ "$ID" = a14 ]; then url="$A14_URL"; else url="$A15_URL"; fi
+          if [ -n "$url" ]; then
+            curl --fail --silent --show-error --location --retry 3 --output work/firmware.zip "$url"
+          else
+            .venv/bin/pip install 'git+https://github.com/Azkali/samloader.git'
+            version="$PDA/$CSC/$PDA/$PDA"
+            .venv/bin/samloader -m SM-M146B -r TUR download -v "$version" -O work
+            mapfile -t files < <(find work -maxdepth 1 -type f \( -name '*.enc2' -o -name '*.enc4' \))
+            test "${#files[@]}" -eq 1
+            enc="${files[0]}"
+            .venv/bin/samloader -m SM-M146B -r TUR decrypt -v "$version" -V "${enc: -1}" -i "$enc" -o work/firmware.zip
+            rm "$enc"
+          fi
+          .venv/bin/python -m zipfile -l work/firmware.zip > report/archive-list.txt
+          DOWNLOAD
+          cat > /tmp/luna61-audit.sh <<'AUDIT'
+          set -euo pipefail
+          sudo --preserve-env=ID,PDA,CSC,EXPECTED_SHA,LUNA_TOOL_ROOT .venv/bin/python - <<'PY'
+          import os, pathlib, hashlib, struct, json, zipfile, tarfile, shutil, subprocess, re, xml.etree.ElementTree as ET, gzip, stat
+          import lz4.frame
+          S=pathlib.Path('snapshots')/os.environ['ID']; S.mkdir(parents=True,exist_ok=True)
+          P=pathlib.Path; W=P('work'); R=P('report'); M=W/'mnt'; M.mkdir(exist_ok=True)
+          ID=os.environ['ID']; PDA=os.environ['PDA']; CSC=os.environ['CSC']; EXPECT=os.environ['EXPECTED_SHA']
+          B=1024*1024
+
+          def digest(p):
+              h=hashlib.sha256()
+              with open(p,'rb') as f:
+                  while b:=f.read(B): h.update(b)
+              return h.hexdigest()
+          def exact(f,n):
+              b=f.read(n)
+              if len(b)!=n: raise ValueError('truncated image')
+              return b
+          def copy_n(f,o,n):
+              while n:
+                  b=exact(f,min(n,B)); o.write(b); n-=len(b)
+          def unsparse(f,o):
+              head=exact(f,28)
+              if head[:4]!=b'\x3a\xff\x26\xed':
+                  o.write(head); shutil.copyfileobj(f,o,B); return
+              _,major,minor,fh,ch,bs,blocks,chunks,crc=struct.unpack('<I4H4I',head)
+              if major!=1 or fh<28 or ch<12 or not 0<bs<=B or blocks*bs>24*1024**3: raise ValueError('invalid sparse header')
+              exact(f,fh-28); count=0
+              for _ in range(chunks):
+                  typ,_,nb,total=struct.unpack_from('<HHII',exact(f,ch)); n=nb*bs
+                  count+=nb
+                  if count>blocks: raise ValueError('sparse overflow')
+                  if typ==0xcac1 and total==ch+n: copy_n(f,o,n)
+                  elif typ==0xcac2 and total==ch+4:
+                      fill=exact(f,4)
+                      if fill==bytes(4): o.seek(n,1)
+                      else:
+                          if n%4: raise ValueError('unaligned fill')
+                          while n:
+                              size=min(n,B); o.write(fill*(size//4)); n-=size
+                  elif typ==0xcac3 and total==ch: o.seek(n,1)
+                  elif typ==0xcac4 and total==ch+4 and nb==0: exact(f,4)
+                  else: raise ValueError('invalid sparse chunk')
+              if count!=blocks: raise ValueError('sparse length mismatch')
+              o.truncate(blocks*bs)
+
+          def metadata(f):
+              f.seek(4096); geo=exact(f,52)
+              if struct.unpack_from('<I',geo)[0]!=0x616c4467: raise ValueError('geometry magic')
+              f.seek(12288); base=exact(f,128)
+              if struct.unpack_from('<I',base)[0]!=0x414c5030: raise ValueError('LP magic')
+              hs=struct.unpack_from('<I',base,8)[0]; ts=struct.unpack_from('<I',base,44)[0]
+              if not 128<=hs<=4096 or ts>1024*1024: raise ValueError('LP size')
+              f.seek(12288); h=bytearray(exact(f,hs)); t=exact(f,ts)
+              expected=bytes(h[12:44]); h[12:44]=bytes(32)
+              if hashlib.sha256(h).digest()!=expected or hashlib.sha256(t).digest()!=h[48:80]: raise ValueError('LP checksum')
+              po,pn,ps=struct.unpack_from('<III',h,80); eo,en,es=struct.unpack_from('<III',h,92)
+              do,dn,ds=struct.unpack_from('<III',h,116)
+              if dn!=1 or ps<52 or es<24 or po+pn*ps>ts or eo+en*es>ts: raise ValueError('unsupported LP layout')
+              out={}
+              for i in range(pn):
+                  pos=po+i*ps; name=t[pos:pos+36].split(b'\0')[0].decode(); _,start,count,_=struct.unpack_from('<IIII',t,pos+36)
+                  if not re.fullmatch(r'[a-zA-Z0-9_]+',name) or name in out or start+count>en: raise ValueError('invalid partition')
+                  out[name]=[struct.unpack_from('<QIQI',t,eo+j*es) for j in range(start,start+count)]
+              return out
+
+          def layout(p):
+              with p.open('rb') as f:
+                  f.seek(4096); g=exact(f,52)
+                  if struct.unpack_from('<I',g)[0]!=0x616c4467 or struct.unpack_from('<I',g,4)[0]!=52: raise ValueError('unsupported geometry')
+                  expected=g[8:40]; gg=bytearray(g); gg[8:40]=bytes(32)
+                  if hashlib.sha256(gg).digest()!=expected: raise ValueError('geometry checksum')
+                  ms,slots,block=struct.unpack_from('<III',g,40)
+                  f.seek(12288); h=exact(f,128)
+                  magic,major,minor,hs=struct.unpack_from('<IHHI',h)
+                  ts=struct.unpack_from('<I',h,44)[0]
+                  if magic!=0x414c5030 or (major,minor,hs)!=(10,0,128) or ts>ms-hs: raise ValueError('unsupported LP header')
+                  t=exact(f,ts)
+              def table(offset,minimum):
+                  start,count,width=struct.unpack_from('<III',h,offset)
+                  if width<minimum or start+count*width>len(t): raise ValueError('bad LP table')
+                  return [t[start+i*width:start+(i+1)*width] for i in range(count)]
+              def name(b):
+                  s=b.split(b'\0',1)[0].decode('ascii')
+                  if not re.fullmatch(r'[A-Za-z0-9_]+',s): raise ValueError('bad LP name')
+                  return s
+              groups=[]
+              for row in table(104,48):
+                  flag,maximum=struct.unpack_from('<IQ',row,36)
+                  if flag: raise ValueError('unsupported group flags')
+                  groups.append({'name':name(row[:36]),'max_bytes':maximum})
+              devices=table(116,64)
+              if len(devices)!=1: raise ValueError('multiple super devices unsupported')
+              first,align,offset,size=struct.unpack_from('<QIIQ',devices[0]); dev=name(devices[0][24:60]); flags=struct.unpack_from('<I',devices[0],60)[0]
+              if flags or dev!='super': raise ValueError('unsupported device layout')
+              parts={}
+              for row in table(80,52):
+                  attr,start,count,group=struct.unpack_from('<IIII',row,36)
+                  if attr not in (0,1) or group>=len(groups): raise ValueError('unsupported partition attributes')
+                  parts[name(row[:36])]={'attr':attr,'group':groups[group]['name']}
+              return {'metadata_size':ms,'slots':slots,'block_size':block,'device':dev,'device_size':size,'alignment':align,'alignment_offset':offset,'first_logical_sector':first,'groups':groups,'partitions':parts}
+
+          def avb_command(label, args):
+              tool=P(os.environ['LUNA_TOOL_ROOT'])/'bin'/'avbtool'
+              try:
+                  env=os.environ.copy(); tr=tool.parent.parent; env['LD_LIBRARY_PATH']=str(tr/'lib64')+':'+str(tr/'lib'); env['PATH']=str(tool.parent)+':'+env.get('PATH','/usr/bin:/bin')
+                  proc=subprocess.run([str(tool),*map(str,args)],env=env,capture_output=True,text=True,errors='replace',timeout=900)
+                  text=proc.stdout+'\n'+proc.stderr
+                  (R/(label+'.log')).write_text(text)
+                  return {'status':'PASS' if proc.returncode==0 else 'FAIL','rc':proc.returncode,'log':label+'.log'}
+              except (OSError,subprocess.TimeoutExpired) as e:
+                  (R/(label+'.log')).write_text(str(e))
+                  return {'status':'BLOCKED','reason':str(e),'log':label+'.log'}
+          def avb(p):
+              with p.open('rb') as f: h=f.read(256)
+              if h[:4]!=b'AVB0' or len(h)<256: return {'status':'unrecognized'}
+              return {'required_libavb':list(struct.unpack_from('>II',h,4)), 'algorithm':struct.unpack_from('>I',h,28)[0], 'rollback_index':struct.unpack_from('>Q',h,112)[0], 'flags':struct.unpack_from('>I',h,120)[0], 'rollback_location':struct.unpack_from('>I',h,124)[0]}
+          def boot(p):
+              with p.open('rb') as f:
+                  h=f.read(4096); result={'magic':h[:8].decode('ascii','replace')}
+                  if h[:8]==b'ANDROID!' and len(h)>=44:
+                      version=struct.unpack_from('<I',h,40)[0]; size=struct.unpack_from('<I',h,8)[0]; result.update(header_version=version,kernel_bytes=size)
+                      page=4096 if version in (3,4) else struct.unpack_from('<I',h,36)[0]
+                      if size and size<128*B and 512<=page<=65536:
+                          f.seek(page); k=exact(f,size); result['kernel_sha256']=hashlib.sha256(k).hexdigest(); result['compression']='raw_or_unknown'
+                          try:
+                              if k.startswith(b'\x1f\x8b'): k=gzip.decompress(k); result['compression']='gzip'
+                              elif k.startswith(b'\x04\x22\x4d\x18'): k=lz4.frame.decompress(k); result['compression']='lz4_frame'
+                          except Exception as e: result['decompression_error']=str(e)
+                          match=re.search(rb'Linux version [0-9]+\.[0-9]+\.[0-9]+[^\x00\r\n]{0,220}',k)
+                          start=k.find(b'IKCFG_ST'); end=k.find(b'IKCFG_ED',start+8) if start>=0 else -1
+                          if start>=0 and end>start:
+                              try: (S/'kernel.config').write_bytes(gzip.decompress(k[start+8:end]))
+                              except Exception as e: result['config_error']=str(e)
+                          result['kernel_banner']=match.group().decode('ascii','replace') if match else None
+                  elif h[:8]==b'VNDRBOOT': result['header_version']=struct.unpack_from('<I',h,8)[0]
+                  return result
+
+          def vendor_ramdisk(p):
+              import tempfile
+              data=p.read_bytes(); result={'status':'PARTIAL_ONLY','fragments':[]}
+              def align(n,a): return (n+a-1)//a*a
+              try:
+                  if data[:8]!=b'VNDRBOOT': raise ValueError('not vendor boot')
+                  version,page,_,_,size=struct.unpack_from('<5I',data,8)
+                  if version not in (3,4) or page not in (2048,4096,8192,16384,32768,65536): raise ValueError('unsupported header')
+                  hs,dtb=struct.unpack_from('<II',data,2096)
+                  start=align(hs,page); payload=data[start:start+size]
+                  if len(payload)!=size: raise ValueError('truncated ramdisk')
+                  entries=[('combined',payload)]
+                  if version==4:
+                      table_size,count,entry_size=struct.unpack_from('<III',data,2112)
+                      ts=start+align(size,page)+align(dtb,page)
+                      if count:
+                          if entry_size<108 or count*entry_size>table_size or ts+table_size>len(data): raise ValueError('invalid ramdisk table')
+                          entries=[]
+                          for i in range(count):
+                              pos=ts+i*entry_size; n,o,typ=struct.unpack_from('<III',data,pos)
+                              if o+n>size: raise ValueError('fragment outside ramdisk')
+                              name=data[pos+12:pos+44].split(b'\0')[0].decode('ascii','replace')
+                              entries.append((str(i)+'-'+name,payload[o:o+n]))
+                  for name,blob in entries:
+                      entry={'name':name,'compressed_bytes':len(blob),'modules':{},'fstab_files':[]}; result['fragments'].append(entry)
+                      try:
+                          if blob[:2]==b'\x1f\x8b': raw=gzip.decompress(blob)
+                          elif blob[:4] in (b'\x04\x22\x4d\x18',b'\x02\x21\x4c\x18'):
+                              raw=subprocess.run(['lz4','-dc'],input=blob,capture_output=True,check=True,timeout=120).stdout
+                          elif blob.startswith((b'070701',b'070702')): raw=blob
+                          else: raise ValueError('unknown ramdisk compression')
+                          off=0; seen_trailer=False
+                          while off<len(raw):
+                              if not raw[off:].strip(b'\0'): break
+                              if raw[off:off+6] not in (b'070701',b'070702'): raise ValueError('unsupported cpio or concatenated archive')
+                              if off+110>len(raw): raise ValueError('truncated cpio header')
+                              fields=[int(raw[off+6+i*8:off+14+i*8],16) for i in range(13)]
+                              mode,sz,ns=fields[1],fields[6],fields[11]; end=off+110+ns
+                              if ns<1 or end>len(raw) or raw[end-1]!=0: raise ValueError('invalid cpio name')
+                              path=raw[off+110:end-1].decode('utf-8','replace'); pos=align(end,4)
+                              if pos+sz>len(raw): raise ValueError('truncated cpio body')
+                              off=align(pos+sz,4)
+                              if path=='TRAILER!!!': seen_trailer=True; break
+                              if stat.S_ISREG(mode) and re.search(r'\.ko(?:\.(?:gz|xz|zst))?$',path):
+                                  content=raw[pos:pos+sz]
+                                  with tempfile.TemporaryDirectory() as tmp:
+                                      mod=P(tmp)/('module'+''.join(P(path).suffixes[-2:] if not path.endswith('.ko') else ['.ko'])); mod.write_bytes(content)
+                                      info=subprocess.run(['modinfo','-F','vermagic',str(mod)],capture_output=True,text=True)
+                                      crc=subprocess.run(['modprobe','--show-modversions',str(mod)],capture_output=True,text=True)
+                                  entry['modules'][path]={'sha256':hashlib.sha256(content).hexdigest(),'vermagic':info.stdout.strip(),'vermagic_rc':info.returncode,'modversions':crc.stdout,'modversions_rc':crc.returncode}
+                              if stat.S_ISREG(mode) and 'fstab' in P(path).name: entry['fstab_files'].append(path)
+                          if not seen_trailer: raise ValueError('missing cpio trailer')
+                          if raw[off:].strip(b'\0'): raise ValueError('additional cpio data not inspected')
+                          entry['status']='PARSED'
+                      except Exception as e: entry['status']='BLOCKED'; entry['reason']=str(e)
+              except Exception as e: result['reason']=str(e)
+              return result
+
+          result={'status':'ANALYSIS_ONLY','flashable':False,'pda':PDA,'firmware_sha256':digest(W/'firmware.zip'),'boot':{},'avb':{},'partitions':{},'errors':[]}
+          if result['firmware_sha256']!=EXPECT: raise RuntimeError('R1 firmware SHA-256 mismatch')
+          try:
+              with zipfile.ZipFile(W/'firmware.zip') as z:
+                  ap=[i for i in z.infolist() if P(i.filename).name.startswith('AP_') and i.filename.endswith(('.tar.md5','.tar')) and PDA in i.filename]
+                  if len(ap)!=1: raise ValueError('AP mismatch')
+                  with z.open(ap[0]) as src, tarfile.open(fileobj=src,mode='r|*') as t:
+                      for m in t:
+                          if not m.isfile(): continue
+                          name=P(m.name).name; plain=name.removesuffix('.lz4')
+                          if plain not in ('super.img','boot.img','init_boot.img','vendor_boot.img','dtbo.img','vbmeta.img','vbmeta_system.img'): continue
+                          out=W/plain
+                          if out.exists(): raise ValueError('duplicate AP member')
+                          f=t.extractfile(m); stream=lz4.frame.open(f,'rb') if name.endswith('.lz4') else f
+                          with out.open('wb') as o:
+                              if plain=='super.img': unsparse(stream,o)
+                              else: shutil.copyfileobj(stream,o,B)
+              (W/'firmware.zip').unlink()
+              for name in ('boot.img','init_boot.img','vendor_boot.img','dtbo.img','vbmeta.img','vbmeta_system.img'):
+                  p=W/name
+                  if not p.exists(): result['errors'].append('missing '+name); continue
+                  info={'sha256':digest(p),'bytes':p.stat().st_size}
+                  if name.startswith('vbmeta'): result['avb'][name]=info|avb(p)
+                  else: result['boot'][name]=info|(boot(p) if name in ('boot.img','init_boot.img','vendor_boot.img') else {})
+              if (W/'vendor_boot.img').is_file():
+                  result['vendor_ramdisk']=vendor_ramdisk(W/'vendor_boot.img')
+              result['avb_tools']={}
+              for name in ('vbmeta.img','vbmeta_system.img'):
+                  p=W/name
+                  if p.is_file(): result['avb_tools'][name]={'info':avb_command(name+'-info',['info_image','--image',p])}
+              with (W/'super.img').open('rb') as f:
+                  parts=metadata(f); super_size=(W/'super.img').stat().st_size
+                  for name,exts in parts.items():
+                      p=W/(name+'.img'); size=sum(e[0]*512 for e in exts)
+                      if not size: result['partitions'][name]={'bytes':0}; continue
+                      with p.open('wb') as o:
+                          for sectors,typ,start,source in exts:
+                              n=sectors*512
+                              if typ==0 and source==0 and (start+sectors)*512<=super_size:
+                                  f.seek(start*512); copy_n(f,o,n)
+                              elif typ==1: o.seek(n,1)
+                              else: raise ValueError('unsupported LP extent')
+                          o.truncate(size)
+                      item={'bytes':size,'sha256':digest(p),'files':{},'properties':{},'vintf':{},'modules':{}}
+                      result['partitions'][name]=item
+                      with p.open('rb') as q:
+                          q.seek(1024); h=q.read(64)
+                      fs='erofs' if h[:4]==b'\xe2\xe1\xf5\xe0' else 'ext4' if h[56:58]==b'\x53\xef' else None
+                      item['filesystem']=fs
+                      if not fs: result['errors'].append(name+': unknown filesystem'); p.unlink(); continue
+                      opts='loop,ro,nosuid,nodev,noexec'+(',noload' if fs=='ext4' else '')
+                      try:
+                          subprocess.run(['sudo','mount','-t',fs,'-o',opts,str(p),str(M)],check=True)
+                          try:
+                              if name=='vendor':
+                                  apex_dir=S/'apex'; apex_dir.mkdir(exist_ok=True)
+                                  tool=P(os.environ['LUNA_TOOL_ROOT'])/'bin'/'apexd_host'
+                                  env=os.environ.copy(); tr=tool.parent.parent
+                                  env['LD_LIBRARY_PATH']=str(tr/'lib64')+':'+str(tr/'lib'); env['PATH']=str(tool.parent)+':'+env.get('PATH','/usr/bin:/bin')
+                                  if tool.is_file():
+                                      try:
+                                          proc=subprocess.run([str(tool),'--vendor_path',str(M.resolve()),'--apex_path',str(apex_dir.resolve())],env=env,capture_output=True,text=True,errors='replace',timeout=600)
+                                          (R/'apexd-host.log').write_text(proc.stdout+'\n'+proc.stderr)
+                                          if proc.returncode or not (apex_dir/'apex-info-list.xml').is_file(): shutil.rmtree(apex_dir)
+                                      except (OSError,subprocess.TimeoutExpired) as exc:
+                                          (R/'apexd-host.log').write_text(str(exc)); shutil.rmtree(apex_dir)
+                                  else:
+                                      (R/'apexd-host.log').write_text('BLOCKED: apexd_host unavailable; no fabricated apex list')
+                              for root,dirs,files in os.walk(M,followlinks=False):
+                                  for fn in files:
+                                      q=P(root)/fn; rel=q.relative_to(M).as_posix(); low=rel.lower()
+                                      if q.is_symlink() or not stat.S_ISREG(q.stat().st_mode): continue
+                                      selected=fn in ('build.prop','prop.default') or '/vintf/' in '/'+low or '/selinux/' in '/'+low or '/lib/modules/' in '/'+low or '/etc/init/' in '/'+low or '/lib/hw/' in '/'+low or '/lib64/hw/' in '/'+low or '/bin/hw/' in '/'+low or any(x in low for x in ('ssrm','thermal','bluetooth','nfc','lights','display','powerhint','ril','ims'))
+                                      # Retain only local metadata inputs (never uploaded as artifacts).
+                                      if ('/vintf/' in '/'+low or '/selinux/' in '/'+low or fn in ('build.prop','prop.default')):
+                                          if q.stat().st_size <= 32*1024*1024:
+                                              dst=S/name/rel; dst.parent.mkdir(parents=True,exist_ok=True); shutil.copyfile(q,dst)
+                                      if re.search(r'\.ko(?:\.(?:gz|xz|zst))?$',fn):
+                                          modinfo=subprocess.run(['modinfo','-F','vermagic',str(q)],capture_output=True,text=True)
+                                          versions=subprocess.run(['modprobe','--show-modversions',str(q)],capture_output=True,text=True)
+                                          dst=S/'module-reports'/name/(rel+'.json'); dst.parent.mkdir(parents=True,exist_ok=True)
+                                          dst.write_text(json.dumps({'vermagic':modinfo.stdout.strip(),'vermagic_rc':modinfo.returncode,'modversions':versions.stdout,'modversions_rc':versions.returncode,'stderr':versions.stderr}))
+                                      if not selected: continue
+                                      item['files'][rel]={'bytes':q.stat().st_size,'sha256':digest(q)}
+                                      if fn in ('build.prop','prop.default'):
+                                          item['properties'][rel]={k:v for line in q.read_text(errors='replace').splitlines() if '=' in line and not line.startswith('#') for k,v in [line.split('=',1)] if k.startswith(('ro.build.','ro.vendor.','ro.product.','ro.vndk.','ro.board.','ro.bootimage.'))}
+                                      if '/vintf/' in '/'+low and fn.endswith('.xml'):
+                                          try:
+                                              xml=ET.parse(q).getroot(); item['vintf'][rel]={'root':xml.tag,'attributes':xml.attrib,'hals':[{'name':h.findtext('name'),'versions':[v.text for v in h.findall('version')],'fqnames':[v.text for v in h.findall('fqname')],'interfaces':[{'name':i.findtext('name'),'instances':[v.text for v in i.findall('instance')]} for i in h.findall('interface')]} for h in xml.findall('hal')]}
+                                          except ET.ParseError as e: result['errors'].append(rel+': '+str(e))
+                                      if re.search(r'\.ko(?:\.(?:gz|xz|zst))?$',fn):
+                                          proc=subprocess.run(['modinfo','-F','vermagic',str(q)],capture_output=True,text=True); item['modules'][rel]={'vermagic':proc.stdout.strip() if proc.returncode==0 else None}
+                          finally: subprocess.run(['sudo','umount',str(M)],check=True)
+                      except subprocess.CalledProcessError as e: result['errors'].append(name+': mount or unmount failed '+str(e)); raise
+                      finally: pass  # Retain raw logical image for local AVB verification only.
+              if ID=='a15':
+                  (S/'layout.json').write_text(json.dumps(layout(W/'super.img'),indent=2))
+              (W/'super.img').unlink(missing_ok=True)
+              for name in ('vbmeta.img','vbmeta_system.img'):
+                  p=W/name
+                  if p.is_file():
+                      result['avb_tools'][name]['verify_available_images']=avb_command(name+'-verify',['verify_image','--image',p])
+                      result['avb_tools'][name]['scope']='Embedded-key integrity and available descriptors only; no device trust anchor or rollback validation.'
+              dest=P('candidate-inputs'); dest.mkdir(exist_ok=True)
+              expected_plan={'odm': {'source': 'a14', 'bytes': 1372160, 'sha256': '80252251080408809fc8018b65b414c4bf7fdc74250abf0749533cade9ab914c', 'same_as_a15': False}, 'product': {'source': 'a14', 'bytes': 1657888768, 'sha256': 'cd311335dce83b76faf4997e2fb18de3d3e74bb0e6643bb88e5a843cbf100011', 'same_as_a15': False}, 'system': {'source': 'a14', 'bytes': 5318033408, 'sha256': 'df5bd85246eae6f85ccec84992e98797d72d318ed06eba6be963b5df070e037f', 'same_as_a15': False}, 'system_dlkm': {'source': 'a15', 'bytes': 348160, 'sha256': '2f87c5210df1ccfd21e009c28d4d9b72d4b04843810b4c638aaa7670d920f9fa', 'same_as_a15': True}, 'vendor': {'source': 'a14', 'bytes': 689758208, 'sha256': 'a0689fb5721adf5d3618465840caf3543f53d40dcd2256d811fc0bc404840b71', 'same_as_a15': False}, 'vendor_dlkm': {'source': 'a15', 'bytes': 348160, 'sha256': 'c53d4035671c89f8d80cdbb5848f163f785a29b580dd863fe130abe47bb7d6a2', 'same_as_a15': True}}
+              for name, item in expected_plan.items():
+                  if item['source']!=ID: continue
+                  current=result['partitions'].get(name,{})
+                  if current.get('bytes')!=item['bytes'] or current.get('sha256')!=item['sha256']:
+                      raise ValueError('R32 source partition changed: '+name)
+                  (W/(name+'.img')).rename(dest/(name+'.img'))
+              shutil.copyfile(W/'vbmeta_system.img',dest/('vbmeta_system_'+ID+'.img'))
+              if ID=='a15':
+                  shutil.copyfile(W/'vbmeta_system.img',dest/'vbmeta_system.img')
+          finally:
+              (R/'deep-audit.json').write_text(json.dumps(result,indent=2))
+          if result['errors']: raise RuntimeError('Incomplete audit; inspect errors')
+          PY
+          AUDIT
+          for ID in a14 a15; do
+            export ID
+            if [ "$ID" = a14 ]; then
+              export PDA=M146BXXS8CYB1 CSC=M146BOJM8CYB1 EXPECTED_SHA=02407aeb7a26005e9e49c250aaa8117be85594b8437a654580b39cfd77ee87e4
+            else
+              export PDA=M146BXXSFDZI1 CSC=M146BOJMFDZI1 EXPECTED_SHA=805388c8f5da732cf18a3c77d1ce800be0f8a54af0d05ec845407078d21e9d00
+            fi
+            mkdir -p work report
+            bash /tmp/luna61-download.sh
+            bash /tmp/luna61-audit.sh
+            mkdir -p "report/$ID"
+            mv report/archive-list.txt report/deep-audit.json "report/$ID/"
+            find report -maxdepth 1 -name '*.log' -exec mv -t "report/$ID/" {} +
+            sudo chown -R "$(id -u):$(id -g)" snapshots report candidate-inputs
+            sudo rm -rf work
+            df -h .
+          done
+      - name: Build native userspace candidate with F DLKM and verify round trip
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, json, hashlib, subprocess, shutil, struct, re, os
+          P=pathlib.Path
+          out=P('report/gates'); dest=P('candidate-inputs'); image_dir=P('candidate-output'); image_dir.mkdir(exist_ok=True)
+          plan={'odm': {'source': 'a14', 'bytes': 1372160, 'sha256': '80252251080408809fc8018b65b414c4bf7fdc74250abf0749533cade9ab914c', 'same_as_a15': False}, 'product': {'source': 'a14', 'bytes': 1657888768, 'sha256': 'cd311335dce83b76faf4997e2fb18de3d3e74bb0e6643bb88e5a843cbf100011', 'same_as_a15': False}, 'system': {'source': 'a14', 'bytes': 5318033408, 'sha256': 'df5bd85246eae6f85ccec84992e98797d72d318ed06eba6be963b5df070e037f', 'same_as_a15': False}, 'system_dlkm': {'source': 'a15', 'bytes': 348160, 'sha256': '2f87c5210df1ccfd21e009c28d4d9b72d4b04843810b4c638aaa7670d920f9fa', 'same_as_a15': True}, 'vendor': {'source': 'a14', 'bytes': 689758208, 'sha256': 'a0689fb5721adf5d3618465840caf3543f53d40dcd2256d811fc0bc404840b71', 'same_as_a15': False}, 'vendor_dlkm': {'source': 'a15', 'bytes': 348160, 'sha256': 'c53d4035671c89f8d80cdbb5848f163f785a29b580dd863fe130abe47bb7d6a2', 'same_as_a15': True}}
+          layout=json.loads(P('snapshots/a15/layout.json').read_text())
+          report={'status':'BUILD_STARTED','flashable':False,'plan':plan,'stock_layout':layout,'checks':{},'decision':'NOT_FLASHABLE'}
+          path=out/'R41-build.json'
+          def save(): path.write_text(json.dumps(report,indent=2))
+          def hash_file(p):
+              h=hashlib.sha256()
+              with p.open('rb') as f:
+                  while b:=f.read(1024*1024): h.update(b)
+              return h.hexdigest()
+          def run(name, cmd):
+              with (out/(name+'.log')).open('w') as f:
+                  p=subprocess.run(list(map(str,cmd)),stdout=f,stderr=subprocess.STDOUT,timeout=1800)
+              report['checks'][name]={'rc':p.returncode,'status':'PASS' if p.returncode==0 else 'FAIL'}; save()
+              return p.returncode
+          try:
+              save()
+              if set(layout['partitions'])!=set(plan): raise RuntimeError('stock logical partition names differ')
+              for name,entry in plan.items():
+                  p=dest/(name+'.img')
+                  if p.stat().st_size!=entry['bytes'] or hash_file(p)!=entry['sha256']: raise RuntimeError('source mismatch: '+name)
+              report['checks']['source_images']={'status':'PASS'}
+              for group in layout['groups']:
+                  used=sum(plan[n]['bytes'] for n,x in layout['partitions'].items() if x['group']==group['name'])
+                  if group['max_bytes'] and used>group['max_bytes']: raise RuntimeError('group capacity exceeded')
+              if shutil.disk_usage('.').free < layout['device_size']*2+1024**3: raise RuntimeError('insufficient workspace for sparse and raw round trip')
+              sparse=image_dir/'super.CANDIDATE-NOT-FLASHABLE.img'
+              cmd=['lpmake','--metadata-size',layout['metadata_size'],'--metadata-slots',layout['slots'],'--block-size',layout['block_size'],'--super-name',layout['device'],'--device',f"{layout['device']}:{layout['device_size']}:{layout['alignment']}:{layout['alignment_offset']}",'--sparse','--output',sparse]
+              for g in layout['groups']:
+                  if g['name']!='default': cmd+=['--group',f"{g['name']}:{g['max_bytes']}"]
+                  elif g['max_bytes']!=0: raise RuntimeError('nonstandard default group capacity')
+              for name,x in layout['partitions'].items():
+                  attr='readonly' if x['attr']==1 else 'none'
+                  cmd+=['--partition',f"{name}:{attr}:{plan[name]['bytes']}:{x['group']}",'--image',f"{name}={dest/(name+'.img')}"]
+              if run('lpmake',cmd): raise RuntimeError('lpmake failed')
+              raw=P('candidate-raw.img')
+              if run('simg2img',['simg2img',sparse,raw]): raise RuntimeError('sparse decode failed')
+              def read_exact(f,n):
+                  b=f.read(n)
+                  if len(b)!=n: raise ValueError('truncated candidate')
+                  return b
+              if raw.stat().st_size!=layout['device_size']: raise RuntimeError('candidate physical size mismatch')
+              # Independently read the resulting LP metadata and each extent; compare all raw hashes.
+              with raw.open('rb') as f:
+                  f.seek(4096); g=read_exact(f,52); gc=bytearray(g); gc[8:40]=bytes(32)
+                  if struct.unpack_from('<II',g)!=(0x616c4467,52) or hashlib.sha256(gc).digest()!=g[8:40] or struct.unpack_from('<III',g,40)!=(layout['metadata_size'],layout['slots'],layout['block_size']): raise RuntimeError('candidate geometry mismatch')
+                  f.seek(12288); h=read_exact(f,128); ts=struct.unpack_from('<I',h,44)[0]
+                  if struct.unpack_from('<IHHI',h)!=(0x414c5030,10,0,128) or ts>layout['metadata_size']-128: raise RuntimeError('candidate header mismatch')
+                  hc=bytearray(h); hc[12:44]=bytes(32); t=read_exact(f,ts)
+                  if hashlib.sha256(hc).digest()!=h[12:44] or hashlib.sha256(t).digest()!=h[48:80]: raise RuntimeError('candidate metadata checksum mismatch')
+                  def rows(off,minimum):
+                      s,n,w=struct.unpack_from('<III',h,off)
+                      if w<minimum or s+n*w>len(t): raise RuntimeError('candidate bad table')
+                      return [t[s+i*w:s+(i+1)*w] for i in range(n)]
+                  groups=[(b[:36].split(b'\0')[0].decode(),*struct.unpack_from('<IQ',b,36)) for b in rows(104,48)]
+                  if sorted(groups)!=sorted((g['name'],0,g['max_bytes']) for g in layout['groups']): raise RuntimeError('candidate group metadata differs')
+                  devs=rows(116,64)
+                  if len(devs)!=1 or struct.unpack_from('<QIIQ',devs[0])!=(layout['first_logical_sector'],layout['alignment'],layout['alignment_offset'],layout['device_size']) or devs[0][24:60].split(b'\0')[0].decode()!=layout['device'] or struct.unpack_from('<I',devs[0],60)[0]!=0: raise RuntimeError('candidate device metadata differs')
+                  extents=rows(92,24); actual={}
+                  for row in rows(80,52):
+                      name=row[:36].split(b'\0')[0].decode(); attr,start,count,group=struct.unpack_from('<IIII',row,36)
+                      if name in actual or name not in plan or start+count>len(extents) or group>=len(groups) or attr!=layout['partitions'][name]['attr'] or groups[group][0]!=layout['partitions'][name]['group']: raise RuntimeError('candidate partition metadata differs')
+                      digest=hashlib.sha256(); size=0
+                      for e in extents[start:start+count]:
+                          sectors,typ,sector,source=struct.unpack_from('<QIQI',e); n=sectors*512; size+=n
+                          if typ==0 and source==0 and sector>=layout['first_logical_sector'] and (sector+sectors)*512<=raw.stat().st_size:
+                              f.seek(sector*512)
+                              while n:
+                                  b=read_exact(f,min(n,1024*1024)); digest.update(b); n-=len(b)
+                          elif typ==1:
+                              while n:
+                                  b=bytes(min(n,1024*1024)); digest.update(b); n-=len(b)
+                          else: raise RuntimeError('invalid extent')
+                      actual[name]={'bytes':size,'sha256':digest.hexdigest()}
+                  if set(actual)!=set(plan) or any(actual[n]['bytes']!=plan[n]['bytes'] or actual[n]['sha256']!=plan[n]['sha256'] for n in plan): raise RuntimeError('round trip hash mismatch')
+              report['checks']['super_roundtrip']={'status':'PASS','partitions':actual}; save()
+              # Both stock sets are deliberately tested without changing their signatures.
+              rc=run('candidate-stock-f-vbmeta-system',['avbtool','verify_image','--image',dest/'vbmeta_system_a15.img'])
+              rc14=run('candidate-stock-a14-vbmeta-system',['avbtool','verify_image','--image',dest/'vbmeta_system_a14.img'])
+              report['checks']['candidate_avb']={'status':'UNRESOLVED','stock_f_rc':rc,'stock_a14_rc':rc14,'note':'A14 userspace with F DLKM does not have an OEM-signed mixed chain; embedded key checks are not device trust. No vbmeta modified or included.'}
+              report['candidate']={'name':sparse.name,'bytes':sparse.stat().st_size,'sha256':hash_file(sparse)}
+              report['status']='NATIVE_CANDIDATE_BUILT_AND_HASH_VERIFIED'; report['decision']='NO_FLASH_AUTHORIZATION: stock A14 userspace with F DLKM; OEM AVB chain and device trust unresolved; no installer produced; runtime and ABI not verified'
+              (image_dir/'DO-NOT-FLASH.txt').write_text(report['decision']+'\n')
+              save(); print(json.dumps({'status':report['status'],'checks':report['checks'],'decision':report['decision']},indent=2))
+          except Exception as e:
+              report['status']='BUILD_FAILED'; report['error']=str(e); save(); raise
+          PY
+      - name: Assemble guarded experimental FIX2 ZIP
+        run: |
+          set -euo pipefail
+          python3 - <<'PY_PACKAGE'
+          import pathlib, zipfile, hashlib, json, subprocess, shutil, os
+          P=pathlib.Path; out=P('report/gates'); stage=P('/tmp/fix2-stage'); raw=P('candidate-raw.img')
+          report=json.loads((out/'R41-build.json').read_text()); expected=8287944704
+          if report['checks']['super_roundtrip']['status']!='PASS' or raw.stat().st_size!=expected: raise SystemExit('Candidate validation failed')
+          with raw.open('rb') as f:
+              if f.read(4)==bytes.fromhex('3aff26ed'): raise SystemExit('Sparse image forbidden for FIX2 raw writer')
+              f.seek(0); digest=hashlib.file_digest(f,'sha256').hexdigest()
+          script='# Recovery only; no optional software is installed.\nsetdefault import_addons off\nsetdefault magisk_support off\nsetdefault extraction_speed default\nui_print "Galaxy M14 5G - One UI 6.1 experimental installation"\n# FIX2: recovery only. No root manager or addon script is required.\n[[ "$BOOTMODE" == false ]] || abort "FIX2: install from recovery only"\n# Fail before any write if the device or destination is incorrect.\nfix_model="$(getprop ro.product.model) $(getprop ro.product.vendor.model) $(getprop ro.product.device) $(getprop ro.product.vendor.device) $(getprop ro.boot.em.model)"\ncase "$fix_model" in\n  *SM-M146B*|*m14x*) ;;\n  *) abort "FIX1: Galaxy M14 5G not identified; no partitions written" ;;\nesac\n# Store the validated destination for each partition and refuse aliases.\ndeclare -A fix_dest fix_size fix_hash\nfix_check() {\n  local part="$1" need="$2" expected="$3" dest cap ro prior\n  dest="$(find_block "$part")" || abort "FIX2: missing partition $part"\n  dest="$(readlink -f "$dest")" || abort "FIX2: cannot resolve $part"\n  [ -b "$dest" ] || abort "FIX2: not a block device: $part"\n  for prior in "${fix_dest[@]}"; do\n    [ "$prior" != "$dest" ] || abort "FIX2: duplicate destination $part"\n  done\n  cap="$(blockdev --getsize64 "$dest" 2>/dev/null)" || abort "FIX2: cannot read size: $part"\n  [[ "$cap" =~ ^[0-9]+$ ]] || abort "FIX2: invalid size: $part"\n  [ "$cap" -ge "$need" ] || abort "FIX2: insufficient capacity: $part"\n  ro="$(blockdev --getro "$dest" 2>/dev/null)" || abort "FIX2: cannot read write state: $part"\n  [ "$ro" = 0 ] || abort "FIX2: not writable: $part"\n  fix_dest[$part]="$dest"; fix_size[$part]="$need"; fix_hash[$part]="$expected"\n}\nfix_write() {\n  local part="$1" dest="${fix_dest[$1]}" need="${fix_size[$1]}" expected="${fix_hash[$1]}" got\n  [ -b "$dest" ] || abort "FIX2: invalid destination: $part"\n  [ "$(blockdev --getro "$dest" 2>/dev/null)" = 0 ] || abort "FIX2: not writable: $part"\n  # Use the same ZIP extraction tool as the original installer; propagate its status.\n  7z e "$installzip" "$part.img" -so -y -bd -bb2 -bso2 -bsp2 > "$dest" || abort "FIX2: write failed: $part"\n  sync || abort "FIX2: sync failed: $part"\n  got="$(set -o pipefail; head -c "$need" "$dest" | sha256sum)" || abort "FIX2: readback failed: $part"\n  [ "${got%% *}" = "$expected" ] || abort "FIX2: SHA256 mismatch: $part"\n  ui_print "FIX2: verified $part"\n}\n# Check required commands and their expected behavior before any partition writes.\nfor fix_tool in 7z blockdev head sha256sum sync readlink; do\n  command -v "$fix_tool" >/dev/null 2>&1 || abort "FIX2: missing tool $fix_tool"\ndone\nfix_probe="$(set -o pipefail; printf abc | head -c 3 | sha256sum)" || abort "FIX2: hash tool failure"\n[ "${fix_probe%% *}" = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad ] || abort "FIX2: hash tool incompatible"\nif (set -o pipefail; false | true); then abort "FIX2: pipefail unsupported"; fi\n\nfix_base() {\n  local part="$1" need="$2" expected="$3" dest cap got\n  dest="$(find_block "$part")" || abort "R5.1: missing $part"\n  dest="$(readlink -f "$dest")" || abort "R5.1: cannot resolve $part"\n  [ -b "$dest" ] || abort "R5.1: not a block device: $part"\n  cap="$(blockdev --getsize64 "$dest")" || abort "R5.1: size unavailable: $part"\n  [[ "$cap" =~ ^[0-9]+$ ]] && [ "$cap" -ge "$need" ] || abort "R5.1: invalid capacity: $part"\n  got="$(set -o pipefail; head -c "$need" "$dest" | sha256sum)" || abort "R5.1: cannot read $part"\n  [ "${got%% *}" = "$expected" ] || abort "R5.1: baseline mismatch $part; no partitions written"\n}\n# Fail closed: do not alter bootloader, modem, boot images or vbmeta.\nfix_bl="$(getprop ro.boot.bootloader) $(getprop ro.bootloader)"\ncase " $fix_bl " in\n  *" M146BXXSFDZI1 "*) ;;\n  *) abort "Required stock base: M146BXXSFDZI1; no write" ;;\nesac\n[ "$(getprop ro.boot.verifiedbootstate)" = orange ] || abort "Unlocked bootloader state not verified; no write"\n# Refuse mounted logical partitions. Never format data automatically.\nif grep -Eq \'[[:space:]]/(system|system_root|vendor|product|odm|system_ext|system_dlkm|vendor_dlkm)(/|[[:space:]])\' /proc/mounts; then\n  abort "Unmount system/vendor/product/odm in recovery before installation"\nfi\nfix_check super @SIZE_super@ @HASH_super@\n[ "$(blockdev --getsize64 "${fix_dest[super]}")" = @SIZE_super@ ] || abort "Unexpected physical super capacity"\nfix_base "boot" 67108864 c273ebc54038e9eb6cec23fd7d8c155dcd2579659fe6fa5ab5c5435a503ea865\nfix_base "init_boot" 16777216 fb64d7e5fdabb2ad120e0568fb50a3665ed52387b9359a7851829ffebcd704c3\nfix_base "vendor_boot" 33554432 17e7b5ab8d5b4ec7698f680b83309ae22be4fc8bd0df4ee2f58a02bfa3aae6c2\nfix_base "dtbo" 8388608 f04861880ec6556da692476a3891e9b4af2f4f107ada7c07e089ff1c48b18857\nfix_base "vbmeta" 65536 4a17b7e724817f61c18b53aaed8478aaa5267528f3b8cfaca2d11be32d647d6a\n# Match the previously tested unlocked AVB configuration. No vbmeta image is written.\n# Verify the full input before touching the destination.\nfix_zip_hash="$(set -o pipefail; 7z e "$installzip" super.img -so -y -bd -bb0 -bso2 -bsp2 | sha256sum)" || abort "ZIP super read failed; no write"\n[ "${fix_zip_hash%% *}" = @HASH_super@ ] || abort "ZIP super SHA256 mismatch; no write"\nui_print "Installing system partitions only..."\nfix_write super\nui_print "Super partition SHA256 readback verified."\nui_print "Experimental build. Do not relock bootloader."\n'.replace('@SIZE_super@',str(expected)).replace('@HASH_super@',digest)
+          subprocess.run(['bash','-n'],input=script,text=True,check=True)
+          zip_path=P('M14-ONEUI61-R5-EXPERIMENTAL.zip')
+          if shutil.disk_usage('.').free < expected+1024**3: raise SystemExit('Insufficient runner disk for ZIP')
+          with zipfile.ZipFile(stage/'verified-meta.zip') as src, zipfile.ZipFile(zip_path,'x',compression=zipfile.ZIP_DEFLATED,compresslevel=1,allowZip64=True) as dst:
+              for i in src.infolist(): dst.writestr(i,src.read(i))
+              dst.writestr('META-INF/com/google/android/updater-script',script)
+              dst.write(raw,'super.img',compress_type=zipfile.ZIP_DEFLATED,compresslevel=1)
+              dst.writestr('README.txt','Experimental M14 SM-M146B One UI 6.1 system-only transplant. No OEM-signed AVB chain. Requires exact previously tested unlocked Binary F recovery/boot/vbmeta baseline; installer refuses mismatches. Device boot, encryption, security, ABI and banking not validated. No root, system addons, OTA or boot-chain image is included. Never relock while modified. Keep full stock F firmware for recovery.\n')
+              if (stage/'UPSTREAM-LICENSE.txt').exists(): dst.write(stage/'UPSTREAM-LICENSE.txt','UPSTREAM-LICENSE.txt')
+          with zipfile.ZipFile(zip_path) as z:
+              if len(z.namelist())!=len(set(z.namelist())): raise SystemExit('Duplicate ZIP entries')
+              if z.testzip() is not None: raise SystemExit('ZIP CRC failure')
+              if {n for n in z.namelist() if n.endswith('.img') and '/' not in n}!={'super.img'}: raise SystemExit('Unexpected image payload')
+              with z.open('super.img') as f:
+                  if hashlib.file_digest(f,'sha256').hexdigest()!=digest: raise SystemExit('Raw image ZIP SHA mismatch')
+          with zip_path.open('rb') as f: zh=hashlib.file_digest(f,'sha256').hexdigest()
+          (out/'R5-package.json').write_text(json.dumps({'status':'EXPERIMENTAL_ZIP_BUILT_NOT_DEVICE_TESTED','oem_avb_verified':False,'device_boot_verified':False,'zip':zip_path.name,'bytes':zip_path.stat().st_size,'sha256':zh,'super_bytes':expected,'super_sha256':digest,'writes':['super'],'required_baseline':'M146BXXSFDZI1, unlocked, exact previously tested modified vbmeta + stock F boot chain','limitations':['Stock AVB mismatches are not resolved','Static VINTF/strict SELinux not passed','Kernel ABI and runtime not verified','No automatic format or boot chain writes']},indent=2))
+          print('Experimental ZIP built and hash verified; no device test performed')
+          PY_PACKAGE
+      - name: Upload only final experimental ZIP to GoFile
+        run: |
+          set -euo pipefail
+          umask 077
+          response=$(mktemp)
+          trap 'rm -f "$response"' EXIT
+          ROM=M14-ONEUI61-R5-EXPERIMENTAL.zip
+          http=$(curl --silent --show-error --proto '=https' --connect-timeout 30 --max-time 7200 --output "$response" --write-out '%{http_code}' -H "Authorization: Bearer $GOFILE_TOKEN" --form "file=@$ROM" 'https://upload.gofile.io/uploadfile')
+          python3 - "$response" "$http" "$ROM" <<'PY_UPLOAD'
+          import pathlib,sys,json,hashlib,re
+          response,http,rom=sys.argv[1:]; p=pathlib.Path(rom)
+          try: obj=json.loads(pathlib.Path(response).read_text())
+          except Exception: raise SystemExit('GoFile response invalid')
+          if not http.startswith('2') or obj.get('status')!='ok': raise SystemExit('GoFile upload rejected; inspect account before retry')
+          d=obj.get('data',{})
+          if d.get('name')!=p.name or str(d.get('size'))!=str(p.stat().st_size): raise SystemExit('Remote file name/size mismatch')
+          with p.open('rb') as f: md5=hashlib.file_digest(f,'md5').hexdigest()
+          if str(d.get('md5','')).lower()!=md5: raise SystemExit('Remote MD5 missing or mismatched')
+          link=d.get('downloadPage','')
+          if not isinstance(link,str) or not re.fullmatch(r'https://gofile\.io/d/[A-Za-z0-9_-]+/?',link): raise SystemExit('Invalid remote link')
+          pathlib.Path('report/gates/R5-download.txt').write_text('EXPERIMENTAL - NOT DEVICE TESTED\n'+link+'\n')
+          print('GoFile remote size and MD5 verified; link in report artifact')
+          PY_UPLOAD
+      - name: Upload diagnostics only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: M14-STOCK61-R5-REPORT
+          path: report/
+          retention-days: 5
