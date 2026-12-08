@@ -1,0 +1,173 @@
+name: LUNA R585 display and Engmode source gate (NOT FLASHABLE)
+run-name: LUNA R585 display and Engmode / no ROM build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Resolve display calibration and compare Engmode ABI
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/luna-r585-display-source"
+          mkdir -p "$out"
+          work="$RUNNER_TEMP/luna-r585-display-work"
+          mkdir -p "$work"
+          cd "$work"
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          bt="$sdk/build-tools/36.0.0"
+          if [[ ! -x "$bt/apksigner" || ! -x "$bt/aapt2" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'build-tools;36.0.0'
+          fi
+          test -x "$bt/dexdump"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lz4 e2fsprogs binutils
+          python3 -c 'import shutil; n=shutil.disk_usage(".").free; print("free GiB",n/2**30); assert n>=30*2**30,"Need 30 GiB free for exact display source"'
+          git init engine
+          git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+          git -C engine fetch --depth 1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+          git -C engine checkout --detach FETCH_HEAD
+          test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+          cp engine/LICENSE "$out/engine-LICENSE.txt"
+          chmod +x engine/prebuilts/samloader/samloader engine/prebuilts/android-tools/{lpdump,lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+          cat > extract.py <<'PY_EXTRACT'
+          import sys, zipfile, tarfile, shutil
+          from pathlib import Path
+          fw,out=map(Path,sys.argv[1:3]); build=sys.argv[3]
+          with zipfile.ZipFile(fw) as z:
+              aps=[i for i in z.infolist() if Path(i.filename).name.startswith('AP_'+build) and i.filename.endswith(('.tar','.tar.md5'))]
+              if len(aps)!=1: raise RuntimeError('Unique exact firmware AP missing')
+              found=0
+              with z.open(aps[0]) as f,tarfile.open(fileobj=f,mode='r|*') as t:
+                  for m in t:
+                      if m.isfile() and Path(m.name).name=='super.img.lz4':
+                          if found: raise RuntimeError('Duplicate super image')
+                          with t.extractfile(m) as src,out.open('xb') as dst:shutil.copyfileobj(src,dst,8*1024**2)
+                          if out.stat().st_size!=m.size:raise RuntimeError('Truncated image')
+                          found+=1
+              if found!=1:raise RuntimeError('Firmware compressed super missing')
+          PY_EXTRACT
+          cat > audit.py <<'PY_AUDIT'
+          import sys, re, json, hashlib, subprocess, zipfile, xml.etree.ElementTree as ET
+          from pathlib import Path
+          root,out,bt=map(Path,sys.argv[1:4]); part=sys.argv[4]
+          out.mkdir(parents=True,exist_ok=True)
+          keys=set("config_autoBrightnessHbmAmbientLux config_screenBrightnessExtendedMaximum config_lowLimitAtHighestAutoBrightnessLevel config_screenBrightnessForClearView config_screenBrightnessRangeForClearView config_autoBrightnessLevels config_autoBrightnessDisplayValuesNits config_screenBrightnessBacklight config_screenBrightnessNits config_screenBrightnessSettingMinimum config_screenBrightnessSettingMinimumFloat".split())
+          report={'partition':part,'resources':[],'engmode':[],'display_xml':[],'errors':[]}
+          def run(*args):
+              return subprocess.check_output([str(x) for x in args],text=True,errors='replace',stderr=subprocess.STDOUT,timeout=180)
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def relative(p):return str(p.relative_to(root))
+          def resource_blocks(s):
+              chunks=re.split(r'(?m)(?=^\s*resource 0x[0-9a-fA-F]+ )',s)
+              result=[]
+              for c in chunks:
+                  m=re.match(r'\s*resource (0x[0-9a-fA-F]+) (?:[\w.]+:)?([\w]+)/(\w+)',c)
+                  if m and m[3] in keys:
+                      # Preserve raw resource values, including configurations and references.
+                      c=re.split(r'(?m)^\s*(?:type [^ ]+ id=|Package name=)',c)[0]
+                      result.append({'name':m[3],'type':m[2],'id':m[1],'raw':c.strip()})
+              return result
+          for p in sorted(root.rglob('*')):
+              if not p.is_file() or p.is_symlink():continue
+              rel=relative(p); low=rel.lower(); name=p.name.lower()
+              if p.suffix=='.apk' and (name=='framework-res.apk' or '/overlay/' in '/'+low):
+                  try:
+                      hits=resource_blocks(run(bt/'aapt2','dump','resources',p))
+                      if hits:
+                          manifest=run(bt/'aapt2','dump','xmltree',p,'--file','AndroidManifest.xml')
+                          report['resources'].append({'path':rel,'sha256':sha(p),'manifest':manifest,'entries':hits})
+                  except Exception as e:report['errors'].append({'path':rel,'stage':'aapt2','error':str(e)[:500]})
+              if p.suffix=='.xml' and ('display' in low or 'brightness' in low or 'overlay/config' in low or '/vintf/' in '/'+low):
+                  if p.stat().st_size>2*1024**2:continue
+                  t=p.read_text(errors='replace')
+                  if 'engmode' in t.lower() or re.search(r'brightness|highBrightnessMode|ambientLux|<config',t,re.I):
+                      report['display_xml'].append({'path':rel,'sha256':sha(p),'xml':t})
+              if 'engmode' in name or 'engineeringmode' in name:
+                  entry={'path':rel,'sha256':sha(p),'size':p.stat().st_size}
+                  with p.open('rb') as f:magic=f.read(4)
+                  if magic==b'\x7fELF':
+                      try:
+                          entry['elf_header']=run('readelf','-h',p)
+                          entry['dynamic']=run('readelf','-d',p)
+                          entry['symbols']=run('readelf','--dyn-syms','--wide',p)
+                          entry['service_strings']=[s for s in run('strings','-a',p).splitlines() if re.search(r'engmode|ISehEngmode|hwbinder|/dev/binder',s,re.I)][:500]
+                      except Exception as e:report['errors'].append({'path':rel,'stage':'elf','error':str(e)[:500]})
+                  report['engmode'].append(entry)
+              # Capture init/service definitions and property contexts, not the whole firmware.
+              if p.suffix in ('.rc','.xml') and p.stat().st_size<2*1024**2 and ('/init/' in '/'+low or '/vintf/' in '/'+low):
+                  t=p.read_text(errors='replace')
+                  if 'engmode' in t.lower():report['engmode'].append({'path':rel,'sha256':sha(p),'text':t})
+          (out/(part+'.json')).write_text(json.dumps(report,indent=2)+'\n')
+          print(part, 'resource APKs',len(report['resources']),'Engmode records',len(report['engmode']),'errors',len(report['errors']))
+          PY_AUDIT
+          python3 -m py_compile extract.py audit.py
+          for label in stock donor; do
+            if [[ "$label" == stock ]]; then
+              model=SM-M146B; build=M146BXXSFDZI1; version=M146BXXSFDZI1/M146BOJMFDZI1/M146BXXSFDZI1/M146BXXSFDZI1
+            else
+              model=SM-A166B; build=A166BXXUAEZJ5; version=A166BXXUAEZJ5/A166BOXMAEZJ5/A166BXXUAEZJ5/A166BXXUAEZJ5
+            fi
+            mkdir "$out/$label"
+            engine/prebuilts/samloader/samloader download --model "$model" --region TUR --version "$version" -o firmware.zip
+            python3 extract.py firmware.zip super.img.lz4 "$build"
+            rm firmware.zip
+            lz4 -d super.img.lz4 super.img
+            rm super.img.lz4
+            if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then
+              engine/prebuilts/android-tools/simg2img super.img super.raw
+              rm super.img
+              mv super.raw super.img
+            fi
+            if [[ "$label" == stock ]]; then
+              printf '%s  %s\n' 285ed03f7c9cedccd20c62b1d03f1b70a0cbe043ec6ccacc5454bf6558f3f78b super.img | sha256sum -c -
+            fi
+            sha256sum super.img > "$out/$label/super-sha256.txt"
+            engine/prebuilts/android-tools/lpdump super.img > "$out/$label/lpdump.txt"
+            mkdir parts
+            engine/prebuilts/android-tools/lpunpack super.img parts
+            rm super.img
+            count=0
+            for part in parts/*.img; do
+              name=$(basename "$part" .img)
+              if [[ ! "$name" =~ ^(system|system_ext|product|vendor|odm)(_a|_b)?$ ]] || [[ $(stat -c%s "$part") -lt 4096 ]]; then continue; fi
+              mkdir tree
+              magic=$(od -An -tx1 -j1024 -N4 "$part" | tr -d ' \n')
+              if [[ "$magic" == e2e1f5e0 ]]; then
+                engine/prebuilts/erofs-utils/fsck.erofs --extract=tree "$part"
+              elif [[ $(od -An -tx1 -j1080 -N2 "$part" | tr -d ' \n') == 53ef ]]; then
+                debugfs -R 'rdump / tree' "$part"
+              else
+                echo "Unknown filesystem $name"; exit 1
+              fi
+              python3 audit.py tree "$out/$label" "$bt" "$name"
+              rm -rf tree
+              rm "$part"
+              count=$((count+1))
+            done
+            [[ "$count" -ge 3 ]] || { echo 'Missing source partitions'; exit 1; }
+            rm -rf parts
+          done
+          python3 - "$out" <<'PY_COMPARE'
+          import json,sys
+          from pathlib import Path
+          p=Path(sys.argv[1]); summary={'status':'SOURCE_GATE_ONLY_NOT_FLASHABLE','runtime_verified':False,'changes_applied':False}
+          for label in ('stock','donor'):
+              rows=[json.loads(f.read_text()) for f in sorted((p/label).glob('*.json'))]
+              summary[label]={'partitions':[r['partition'] for r in rows],'resource_sources':[{ 'partition':r['partition'],'path':a['path'],'keys':[e['name'] for e in a['entries']]} for r in rows for a in r['resources']], 'engmode_paths':[r['partition']+'/'+a['path'] for r in rows for a in r['engmode']], 'errors':[e for r in rows for e in r['errors']]}
+          (p/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+          PY_COMPARE
+      - name: Upload display and Engmode evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUNA-R585-DISPLAY-ENGMODE-SOURCE-NOT-FLASHABLE
+          path: luna-r585-display-source/
+          retention-days: 1
+          if-no-files-found: warn
