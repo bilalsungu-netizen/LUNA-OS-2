@@ -1,0 +1,186 @@
+name: LUNA Lite 8.5 R25 - consolidated integration and SSRM target checks
+'on':
+  workflow_dispatch:
+    inputs:
+      recore_url:
+        description: Exact original ReCoreUI Revamp M14 ZIP
+        required: true
+        type: string
+        default: https://huggingface.co/datasets/Abhinav2654/RecoreUI-Revamp/resolve/main/releases/m14x/ReCore-Revamp_8.5_SM-M146B_signed.zip
+permissions:
+  contents: read
+  actions: read
+jobs:
+  integrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - name: Reuse R22 verified artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: LUNA-LITE85-R22-BOOT-INTEGRATION-NOT-FLASHABLE
+        run-id: '48393761488'
+        github-token: ${{ github.token }}
+        path: r22-input
+    - name: Reuse R23 verified artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: LUNA-LITE85-R23-VENDOR-BOOT-NOT-FLASHABLE
+        run-id: '48397180326'
+        github-token: ${{ github.token }}
+        path: r23-input
+    - name: Reuse R24 verified artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: LUNA-LITE85-R24-SIGNED-SSRM-NOT-FLASHABLE
+        run-id: '48398973693'
+        github-token: ${{ github.token }}
+        path: r24-input
+    - name: Verify earlier outputs and prepare review bundle
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p r25-report/boot-review r25-report/previous-gates
+        for rev in 22 23 24; do (cd "r${rev}-input"; sha256sum -c SHA256SUMS.txt); done
+        boot=r22-input/boot-review/boot.UNSIGNED-REVIEW-ONLY.bin
+        vendor=$(find r23-input -name vendor_boot.UNSIGNED-REVIEW-ONLY.bin -type f)
+        test -f "$vendor"
+        printf '%s  %s\n' 85d16d4dc6dd9d58d740d4038d0e3acb52d7fb96996b9d09a1c2812f2567f4bd "$boot" da5110430e01db5e0e15ba01f4f03cf0c360d73503623862f196b99de504af61 "$vendor" | sha256sum -c -
+        cp "$boot" "$vendor" r25-report/boot-review/
+        cp r22-input/release-gate.json r25-report/previous-gates/R22.json
+        cp r24-input/R24-signed-integration.json r25-report/previous-gates/R24.json
+        cp "$(find r23-input -name vendor-result.json -type f)" r25-report/previous-gates/R23.json
+        cp -r r22-input/ai-review r25-report/previous-gates/AI
+        cp -r r22-input/display-review r25-report/previous-gates/display
+        printf '%s\n' 'Review only. Unsigned boot payloads; do not flash. No AVB bypass or thermal changes.' > r25-report/README.txt
+    - name: Extract exact original port once; no stock download or kernel compilation
+      shell: bash
+      env:
+        RECORE_URL: ${{ inputs.recore_url }}
+      run: |
+        set -euo pipefail
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq e2fsprogs lz4
+        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        work="$RUNNER_TEMP/r25"; mkdir -p "$work"; cd "$work"
+        python3 -c 'import shutil; assert shutil.disk_usage(".").free >= 25*2**30, "Need 25 GiB free"'
+        git init engine
+        git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+        git -C engine fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+        git -C engine checkout --detach FETCH_HEAD
+        test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+        chmod +x engine/prebuilts/android-tools/{lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+        [[ "$RECORE_URL" == https://* ]]
+        curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --output original.zip "$RECORE_URL"
+        python3 - <<'PY_ZIP'
+        import zipfile,shutil
+        from pathlib import Path
+        with zipfile.ZipFile('original.zip') as z:
+            entries=[i for i in z.infolist() if Path(i.filename).name=='super.img' and not i.is_dir()]
+            assert len(entries)==1
+            with z.open(entries[0]) as s,open('super.img','xb') as d:shutil.copyfileobj(s,d,8*1024**2)
+        PY_ZIP
+        rm original.zip
+        if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then engine/prebuilts/android-tools/simg2img super.img super.raw; rm super.img; mv super.raw super.img; fi
+        printf '%s  %s\n' bb1969354189bc1e6a8dc39b82863208636a835120ed4835e2e8dec689f6632d super.img | sha256sum -c -
+        mkdir parts port
+        engine/prebuilts/android-tools/lpunpack super.img parts; rm super.img
+        for p in parts/*.img; do
+          name=$(basename "$p" .img)
+          case "$name" in system|system_a|system_b|product|product_a|product_b|system_ext|system_ext_a|system_ext_b) ;; *) rm "$p"; continue;; esac
+          [[ $(stat -c %s "$p") -gt 4096 ]] || { rm "$p"; continue; }
+          mkdir "port/$name"
+          if [[ $(od -An -tx1 -j1024 -N4 "$p" | tr -d ' \n') == e2e1f5e0 ]]; then engine/prebuilts/erofs-utils/fsck.erofs --extract="port/$name" "$p"
+          elif [[ $(od -An -tx1 -j1080 -N2 "$p" | tr -d ' \n') == 53ef ]]; then debugfs -R "rdump / port/$name" "$p"
+          else echo "Unknown filesystem $name"; exit 1; fi
+          rm "$p"
+        done
+        rmdir parts
+    - name: Resolve exact SSRM targets and stage prior AI cleanup without flashing
+      shell: bash
+      run: |
+        set -euo pipefail
+        cat > r25-targets.py <<'PY_R25'
+        import sys,json,hashlib,zipfile,shutil,xml.etree.ElementTree as ET
+        from pathlib import Path
+        root,port,out=map(Path,sys.argv[1:]);sys.path.insert(0,str(root/'r24-input'))
+        import audit
+        r24=json.loads((root/'r24-input/R24-signed-integration.json').read_text())
+        stock=root/'r24-input'/r24['review_candidate_path'];native=audit.unique(port,audit.NAME)
+        assert audit.sha(stock)==audit.STOCK and audit.sha(native)==audit.PORT
+        refs=r24['unresolved_framework_references']; assert len(refs)==4
+        # Inspect declarations per archive, not a flattened first-hit index. Preserve duplicate evidence.
+        classes={}; errors=[]; jars=[]
+        for j in sorted(port.rglob('*.jar')):
+            if j.is_symlink() or not j.is_file():continue
+            try:
+                ds=audit.scan(j)
+                if not ds:continue
+                jars.append(str(j.relative_to(port)))
+                for n,(c,_,_) in enumerate(ds,1):
+                    for k,v in c.items():classes.setdefault(k,[]).append((str(j.relative_to(port)),n,v))
+            except Exception as e:errors.append({'path':str(j.relative_to(port)),'error':repr(e)})
+        def apprefs(path):
+            out={'method':set(),'field':set()}
+            for _,m,f in audit.scan(path):out['method'].update(m);out['field'].update(f)
+            return out
+        sr=apprefs(stock);pr=apprefs(native)
+        results=[]
+        for ref in refs:
+            owner,name,sig,kind=[ref[k] for k in ('owner','name','signature','kind')]
+            key=(owner,name,sig);queue=[owner];seen=set();defs=[];exact=[];unknown=[]
+            while queue:
+                c=queue.pop(0)
+                if c in seen:continue
+                seen.add(c)
+                rows=classes.get(c,[])
+                if not rows:unknown.append(c);continue
+                for path,n,(parents,mm,ff) in rows:
+                    members=mm if kind=='method' else ff
+                    candidates=sorted([list(x) for x in members if x[0]==name or (name=='<init>' and x[0]=='<init>')])
+                    row={'class':c,'jar':path,'dex':n,'parents':parents,'same_name_signatures':candidates,'exact':(name,sig) in members}
+                    defs.append(row)
+                    if row['exact']:exact.append(row)
+                    if name not in ('<init>','<clinit>'):queue.extend(parents)
+            results.append({**ref,'stock_dex_reference':key in sr[kind],'port_dex_reference':key in pr[kind],'definitions':defs,'exact_declarations':exact,'unknown_hierarchy':unknown,'static_declaration_found':bool(exact)})
+        # Compare the policy bytes inside the native signed APK rather than editing and invalidating its signature.
+        policies=[]
+        with zipfile.ZipFile(native) as p:
+            for k,v in r24['raw_stock_policies'].items():
+                got=hashlib.sha256(p.read(k)).hexdigest() if k in p.namelist() else None
+                policies.append({'resource':k,'stock_sha256':v['expected'],'native_sha256':got,'identical':got==v['expected']})
+            policy_inventory=sorted(n for n in p.namelist() if n.startswith('res/raw/') and any(k in n.lower() for k in ('siop','ssrm','dvfs')))
+        (out/'framework-targets.json').write_text(json.dumps(results,indent=2))
+        (out/'native-policy-comparison.json').write_text(json.dumps({'policies':policies,'native_policy_inventory':policy_inventory},indent=2))
+        # Carry forward and apply prior AI removal decisions only to an isolated extracted working tree.
+        # No image repack, and no unverified APK or display overlay is activated.
+        manifest=json.loads((root/'r22-input/ai-review/removal-manifest.json').read_text());removed=[]
+        quarantine=port.parent/'r25-ai-quarantine';quarantine.mkdir()
+        for item in manifest:
+            rel=Path(item['path']);assert not rel.is_absolute() and '..' not in rel.parts
+            src=port/rel;assert src.is_file() and not src.is_symlink() and src.resolve().is_relative_to(port.resolve())
+            assert audit.sha(src)==item['sha256'],str(rel)
+            target=quarantine/rel;target.parent.mkdir(parents=True,exist_ok=True);src.rename(target)
+            assert audit.sha(target)==item['sha256'];removed.append({'path':str(rel),'sha256':item['sha256'],'bytes':target.stat().st_size})
+        (out/'ai-staged.json').write_text(json.dumps(removed,indent=2))
+        # Retain original root marker evidence, but don't remove files based on name alone.
+        markers=[]
+        import re
+        for p in port.rglob('*'):
+            if re.search(r'(?i)(magisk|kernelsu|apatch|(^|/)ksud$|(^|/)su$)',str(p.relative_to(port))):markers.append(str(p.relative_to(port)))
+        (out/'root-marker-inventory.json').write_text(json.dumps(markers,indent=2))
+        report={'rom_created':False,'flashable':False,'runtime_verified':False,'ssrm_fixed':False,'kernel_recompiled':False,'stock_downloaded':False,'boot_pair_review_reused':True,'boot_avb_verified':False,'stock_ssrm_apk_installed':False,'native_ssrm_apk_preserved':True,'framework_targets_found':sum(x['static_declaration_found'] for x in results),'framework_targets_total':len(results),'native_apk_references_to_prior_missing_targets':sum(x['port_dex_reference'] for x in results),'native_policy_exact_matches':sum(x['identical'] for x in policies),'native_policy_total':len(policies),'jars_indexed':len(jars),'jar_errors':errors,'ai_files_quarantined':len(removed),'ai_bytes_quarantined':sum(x['bytes'] for x in removed),'root_markers':len(markers),'display_fix_activated':False,'thermal_limits_modified':False,'release_blockers':['Unsigned boot and vendor_boot; actual partition capacity and AVB acceptance not established','SDHMS runtime, Binder/API compatibility and thermal policy loading unverified; no replacement staged','APEX payloads, runtime classloader order, member access flags and service semantics not proven','Display wake and rootless runtime unverified; no full ROM image generated']}
+        (out/'R25-result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+        PY_R25
+        python3 -m py_compile r25-targets.py
+        python3 r25-targets.py "$GITHUB_WORKSPACE" "$RUNNER_TEMP/r25/port" "$GITHUB_WORKSPACE/r25-report"
+        cp r25-targets.py r25-report/
+        (cd r25-report; find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt; sha256sum -c SHA256SUMS.txt)
+    - name: Upload consolidated non-flashable result
+      if: ${{ always() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R25-CONSOLIDATED-NOT-FLASHABLE
+        path: r25-report/
+        retention-days: 7
+        if-no-files-found: error
