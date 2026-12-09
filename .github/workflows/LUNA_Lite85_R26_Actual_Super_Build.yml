@@ -1,0 +1,378 @@
+name: LUNA Lite 8.5 R26 - actual system and super rebuild (review only)
+'on':
+  workflow_dispatch:
+    inputs:
+      recore_url:
+        description: Exact original ReCoreUI Revamp 8.5 SM-M146B ZIP
+        required: true
+        type: string
+        default: https://huggingface.co/datasets/Abhinav2654/RecoreUI-Revamp/resolve/main/releases/m14x/ReCore-Revamp_8.5_SM-M146B_signed.zip
+      upload_review_image:
+        description: Upload multi-GB non-flashable super review image (uses GitHub storage)
+        required: false
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+    - name: Reuse r25-input
+      uses: actions/download-artifact@v4
+      with:
+        name: LUNA-LITE85-R25-CONSOLIDATED-NOT-FLASHABLE
+        run-id: '48410102555'
+        github-token: ${{ github.token }}
+        path: r25-input
+    - name: Reuse r22-input
+      uses: actions/download-artifact@v4
+      with:
+        name: LUNA-LITE85-R22-BOOT-INTEGRATION-NOT-FLASHABLE
+        run-id: '48393761488'
+        github-token: ${{ github.token }}
+        path: r22-input
+    - name: Verify pinned R25 and R22 results without kernel recompilation
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p r26-report r26-input
+        (cd r25-input; sha256sum -c SHA256SUMS.txt)
+        (cd r22-input; sha256sum -c SHA256SUMS.txt)
+        printf '%s  %s\n' 3fb5a975fc2332f66084731d292d5fd53f0c816c588b02ad69f6599c1d1c0f68 'r25-input/ai-staged.json' | sha256sum -c -
+        printf '%s  %s\n' 1dba0a95469e2a0ac7a49d3de3a2b4489d34606e94a6c51c5ab781cba0507379 'r25-input/R25-result.json' | sha256sum -c -
+        printf '%s  %s\n' 85d16d4dc6dd9d58d740d4038d0e3acb52d7fb96996b9d09a1c2812f2567f4bd 'r25-input/boot-review/boot.UNSIGNED-REVIEW-ONLY.bin' | sha256sum -c -
+        printf '%s  %s\n' da5110430e01db5e0e15ba01f4f03cf0c360d73503623862f196b99de504af61 'r25-input/boot-review/vendor_boot.UNSIGNED-REVIEW-ONLY.bin' | sha256sum -c -
+        cp r22-input/system-delta/system/system/etc/floating_feature.xml r26-input/floating_feature.xml
+        cp r22-input/ai-review/status.json r26-input/ai-status.json
+        printf '%s  %s\n' c5bdc32ea836e8dbced6c5458582ea1cc868e0bbe833184d9057c0015abac8cb r26-input/floating_feature.xml | sha256sum -c -
+        cp r25-input/ai-staged.json r26-input/
+        cp r25-input/R25-result.json r26-report/previous-r25.json
+        printf '%s\n' 'R26 is a build candidate, not a flashable ROM. Unsigned boot pair unchanged. SSRM and display unverified. No vbmeta or thermal edits.' > r26-report/README.txt
+    - name: Fetch original port and unpack exact logical partitions
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r26-report"; mkdir -p "$out"
+        work="$RUNNER_TEMP/r26"; mkdir -p "$work"; cd "$work"
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq erofs-utils lz4 zstd
+        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        python3 -c 'import shutil; assert shutil.disk_usage(".").free >= 30*2**30, "Need 30 GiB free"'
+        git init engine
+        git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+        git -C engine fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+        git -C engine checkout --detach FETCH_HEAD
+        test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+        chmod +x engine/prebuilts/android-tools/{lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+        [[ "$RECORE_URL" == https://* ]]
+        curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 -o original.zip "$RECORE_URL"
+        python3 - <<'PY_ZIP'
+        import zipfile,shutil
+        from pathlib import Path
+        with zipfile.ZipFile('original.zip') as z:
+            entries=[i for i in z.infolist() if Path(i.filename).name=='super.img' and not i.is_dir()]
+            assert len(entries)==1
+            with z.open(entries[0]) as s,open('super.img','xb') as d:shutil.copyfileobj(s,d,8*1024**2)
+        PY_ZIP
+        rm original.zip
+        if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then engine/prebuilts/android-tools/simg2img super.img super.raw; rm super.img; mv super.raw super.img; fi
+        printf '%s  %s\n' bb1969354189bc1e6a8dc39b82863208636a835120ed4835e2e8dec689f6632d super.img | sha256sum -c -
+        mkdir parts new orig-mount rebuilt-mount
+        engine/prebuilts/android-tools/lpunpack super.img parts
+        for p in system product; do test -s "parts/$p.img"; done
+        # Require host support for source filesystem; do not rebuild with lost metadata.
+        sudo modprobe erofs || true
+        cat /proc/filesystems | grep -w erofs
+      env:
+        RECORE_URL: ${{ inputs.recore_url }}
+    - name: Build system and product, verify retained metadata, and rebuild super
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r26-report"; mkdir -p "$out"
+        work="$RUNNER_TEMP/r26"; mkdir -p "$work"; cd "$work"
+        cat > r26-build.py <<'PY_BUILD'
+        import os,sys,stat,hashlib,struct,json,subprocess,tarfile,io,shutil
+        from pathlib import Path
+
+        def sha(p):
+            with open(p,'rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+        def digest(b): return hashlib.sha256(b).hexdigest()
+        def check(b,offset):
+            return hashlib.sha256(b[:offset]+bytes(32)+b[offset+32:]).digest()==b[offset:offset+32]
+        def run(*args):
+            print('+',*map(str,args),flush=True); subprocess.run(list(map(str,args)),check=True)
+        def load(p): return json.loads(Path(p).read_text())
+        def dump(p,obj): Path(p).write_text(json.dumps(obj,indent=2)+'\n')
+
+        def tar_filter(part, manifest, replacement):
+            # GNU tar supplies original ownership, ACLs, hard links and PAX xattrs.
+            drops={str(Path(r['path']).relative_to(part)) for r in manifest if r['path'].startswith(part+'/')}
+            mod='system/etc/floating_feature.xml' if part=='system' else None
+            seen=set(); modified=False
+            with tarfile.open(fileobj=sys.stdin.buffer,mode='r|*') as src, tarfile.open(fileobj=sys.stdout.buffer,mode='w|',format=tarfile.PAX_FORMAT) as dst:
+                for member in src:
+                    n=member.name.removeprefix('./').rstrip('/')
+                    if n in drops:
+                        assert member.isreg(),n;seen.add(n);continue
+                    f=src.extractfile(member) if member.isreg() else None
+                    if n==mod:
+                        assert member.isreg() and f is not None
+                        old=f.read();new=Path(replacement).read_bytes()
+                        import xml.etree.ElementTree as ET
+                        a=ET.fromstring(old);b=ET.fromstring(new)
+                        assert a.tag==b.tag and len(a)==len(b)
+                        def mapping(t):
+                            r={}
+                            for child in t:
+                                assert child.tag not in r,'Duplicate floating feature';r[child.tag]=child
+                            return r
+                        aa,bb=mapping(a),mapping(b);assert aa.keys()==bb.keys()
+                        allowed=set(load(Path(replacement).parent/'ai-status.json')['flags_applied_to_extracted_tree'])
+                        assert allowed
+                        changed=set()
+                        for k in aa:
+                            x,y=aa[k],bb[k]
+                            if (x.text,x.attrib,[ET.tostring(c) for c in x])!=(y.text,y.attrib,[ET.tostring(c) for c in y]):
+                                assert k in allowed and (y.text or '').strip().lower()=='false' and x.attrib==y.attrib and not list(x) and not list(y),k
+                                changed.add(k)
+                        assert changed==allowed,(changed,allowed)
+                        member.size=len(new);member.pax_headers.pop('size',None);f=io.BytesIO(new);modified=True
+                    dst.addfile(member,f)
+            assert seen==drops,(seen,drops)
+            assert modified==(mod is not None)
+
+        def snapshot(root,skip=(),mod=None):
+            # Use lstat, and never follow symlinks when walking the untrusted image.
+            root=Path(root);skip=set(skip);rows={};links={}
+            def visit(p,rel):
+                if rel in skip:return
+                s=p.lstat();kind=stat.S_IFMT(s.st_mode)
+                x={n:os.getxattr(p,n,follow_symlinks=False).hex() for n in sorted(os.listxattr(p,follow_symlinks=False))}
+                row={'mode':s.st_mode,'uid':s.st_uid,'gid':s.st_gid,'xattrs':x}
+                if stat.S_ISREG(s.st_mode):
+                    row['sha256']=sha(mod[1]) if mod and rel==mod[0] else sha(p)
+                    if s.st_nlink>1:links.setdefault((s.st_dev,s.st_ino),[]).append(rel)
+                elif stat.S_ISLNK(s.st_mode):row['target']=os.readlink(p)
+                elif stat.S_ISCHR(s.st_mode) or stat.S_ISBLK(s.st_mode):row['rdev']=s.st_rdev
+                rows[rel]=row
+                if stat.S_ISDIR(s.st_mode):
+                    for q in sorted(p.iterdir()):visit(q,q.relative_to(root).as_posix())
+            visit(root,'.')
+            return rows,sorted(sorted(v) for v in links.values() if len(v)>1)
+
+        def sb(p):
+            with open(p,'rb') as f:f.seek(1024);b=f.read(128)
+            assert b[:4]==bytes.fromhex('e2e1f5e0'),'Expected EROFS: '+str(p)
+            return {'block_bits':b[12],'feature_incompat':struct.unpack_from('<I',b,80)[0]}
+
+        def verify_images(part, original_mount, rebuilt_mount, manifest, xml, original, rebuilt, report):
+            drop=[str(Path(r['path']).relative_to(part)) for r in manifest if r['path'].startswith(part+'/')]
+            for row in manifest:
+                if not row['path'].startswith(part+'/'):continue
+                p=Path(original_mount)/Path(row['path']).relative_to(part)
+                assert p.is_file() and not p.is_symlink() and p.stat().st_nlink==1 and sha(p)==row['sha256'],str(p)
+            mod=('system/etc/floating_feature.xml',xml) if part=='system' else None
+            expected,oldlinks=snapshot(original_mount,drop,mod)
+            actual,newlinks=snapshot(rebuilt_mount)
+            changes=[k for k in sorted(expected.keys()|actual.keys()) if expected.get(k)!=actual.get(k)]
+            labels=sum('security.selinux' in x['xattrs'] for x in expected.values())
+            oldsb,newsb=sb(original),sb(rebuilt)
+            oldsize=Path(original).stat().st_size;newsize=Path(rebuilt).stat().st_size
+            data={'partition':part,'original_bytes':oldsize,'rebuilt_bytes':newsize,'removed_apks':drop,'retained_paths':len(expected),'selinux_labeled_paths':labels,'mismatch_count':len(changes),'mismatch_examples':changes[:40],'hardlinks_match':oldlinks==newlinks,'original_features':oldsb,'candidate_features':newsb,'timestamps_not_compared':True,'rebuilt_sha256':sha(rebuilt)}
+            dump(report,data)
+            assert labels>0,'Runner cannot see original SELinux labels; cannot verify roundtrip'
+            assert not changes and oldlinks==newlinks,'Retained file content/ownership/mode/xattr/hardlink mismatch'
+            assert oldsb['block_bits']==newsb['block_bits'] and not (newsb['feature_incompat'] & ~oldsb['feature_incompat']),'New EROFS feature incompatible with original feature set'
+            assert newsize<=oldsize,'Candidate larger than original logical partition'
+
+        def parse_layout(f):
+            # Android liblp metadata. Verify geometry/header/table hashes before interpreting extents.
+            f.seek(4096);g=f.read(4096)
+            assert struct.unpack_from('<I',g)[0]==0x616c4467
+            gs=struct.unpack_from('<I',g,4)[0];assert 52<=gs<=4096 and check(g[:gs],8)
+            f.seek(8192);assert f.read(4096)[:gs]==g[:gs],'Backup geometry differs'
+            maximum,slots,block=struct.unpack_from('<III',g,40)
+            assert 128<=maximum<=4*1024*1024 and 1<=slots<=4 and block==4096
+            def slot(off):
+                f.seek(off);m=f.read(maximum)
+                assert struct.unpack_from('<I',m)[0]==0x414c5030,'Invalid slot magic'
+                major,minor,hs=struct.unpack_from('<HHI',m,4);assert major==10 and 128<=hs<=maximum and check(m[:hs],12)
+                ts=struct.unpack_from('<I',m,44)[0];t=m[hs:hs+ts];assert hs+ts<=maximum and hashlib.sha256(t).digest()==m[48:80]
+                tables=[struct.unpack_from('<III',m,80+i*12) for i in range(4)]
+                def entries(i,size):
+                    a,n,s=tables[i];assert s==size and a+n*s<=len(t);return [t[a+j*s:a+(j+1)*s] for j in range(n)]
+                ps=entries(0,52);es=entries(1,24);devices=entries(3,64);assert len(devices)==1,'Multi-device super unsupported'
+                first=struct.unpack_from('<Q',devices[0])[0]
+                devsize=struct.unpack_from('<Q',devices[0],16)[0]
+                assert devsize<=os.fstat(f.fileno()).st_size and first*512>=12288+2*maximum*slots
+                result={};intervals=[]
+                for p in ps:
+                    name=p[:36].split(b'\0',1)[0].decode('ascii');attr,a,n,grp=struct.unpack_from('<IIII',p,36);assert name and name not in result and a+n<=len(es)
+                    spans=[]
+                    for x in es[a:a+n]:
+                        sectors,typ,data,source=struct.unpack('<QIQI',x);assert sectors>0
+                        if typ==0:
+                            assert source==0 and data>=first and (data+sectors)*512<=devsize
+                            intervals.append((data,data+sectors,name));spans.append((data*512,sectors*512))
+                        elif typ==1:spans.append((None,sectors*512))
+                        else:raise ValueError('Unknown extent type')
+                    result[name]=spans
+                intervals.sort()
+                assert all(a[1]<=b[0] for a,b in zip(intervals,intervals[1:])),'Overlapping extents'
+                return result,first*512
+            primary,first=slot(12288)
+            # Preserve all metadata. Refuse alternate valid slots with a different physical mapping.
+            for i in range(2*slots):
+                off=12288+i*maximum
+                f.seek(off);magic=f.read(4)
+                if magic==b'\0'*4:continue
+                other,otherfirst=slot(off);assert other==primary and otherfirst==first,'Metadata slots differ; do not overwrite extents'
+            f.seek(0);return primary,digest(f.read(first))
+
+        def hash_spans(f,spans):
+            h=hashlib.sha256();zero=bytes(1024*1024)
+            for pos,length in spans:
+                if pos is not None:f.seek(pos)
+                while length:
+                    n=min(length,len(zero));b=f.read(n) if pos is not None else zero[:n];assert len(b)==n;h.update(b);length-=n
+            return h.hexdigest()
+        def replace_super(superfile,parts,new,report):
+            parts,new=Path(parts),Path(new);expected={};changed={}
+            with open(superfile,'r+b') as f:
+                layout,metadata_sha=parse_layout(f)
+                # Verify interpreted mapping against independent AOSP lpunpack output before modifying anything.
+                for p in sorted(parts.glob('*.img')):
+                    spans=layout[p.stem];assert sum(n for _,n in spans)==p.stat().st_size
+                    if not p.stat().st_size:continue
+                    h=sha(p);assert h==hash_spans(f,spans),p.name;expected[p.name]=h
+                assert set(expected)=={n+'.img' for n,s in layout.items() if sum(k for _,k in s)>0}
+                assert {p.name for p in new.glob('*.img')}=={'system.img','product.img'}
+                for p in sorted(new.glob('*.img')):
+                    spans=layout[p.stem];total=sum(n for _,n in spans);size=p.stat().st_size
+                    assert size<=total and all(pos is not None for pos,_ in spans)
+                    h=hashlib.sha256();zero=bytes(1024*1024)
+                    with p.open('rb') as src:
+                        for pos,length in spans:
+                            f.seek(pos)
+                            while length:
+                                n=min(length,len(zero));b=src.read(n);b+=zero[:n-len(b)];f.write(b);h.update(b);length-=n
+                        assert not src.read(1)
+                    expected[p.name]=h.hexdigest();changed[p.name]={'candidate_bytes':size,'partition_bytes':total,'padded_sha256':h.hexdigest()}
+                f.flush();os.fsync(f.fileno());layout2,meta2=parse_layout(f);assert layout2==layout and meta2==metadata_sha
+                for n,h in expected.items():assert hash_spans(f,layout[Path(n).stem])==h,n
+            dump(report,{'metadata_unchanged':True,'metadata_sha256':metadata_sha,'modified_partitions':changed,'expected_unpacked_sha256':expected,'super_sha256':sha(superfile),'flashable':False,'avb_rebuilt':False})
+
+        def readback(parts,report):
+            d=load(report);actual={p.name:sha(p) for p in Path(parts).glob('*.img') if p.stat().st_size>0}
+            assert actual==d['expected_unpacked_sha256'],(actual,d['expected_unpacked_sha256'])
+            d['independent_lpunpack_readback']=True;dump(report,d)
+
+        if __name__=='__main__':
+            mode=sys.argv[1];a=sys.argv[2:]
+            if mode=='tar':tar_filter(a[0],load(a[1]),a[2])
+            elif mode=='verify':verify_images(a[0],a[1],a[2],load(a[3]),*a[4:])
+            elif mode=='super':replace_super(*a)
+            elif mode=='readback':readback(*a)
+            else:raise ValueError(mode)
+        PY_BUILD
+        python3 -m py_compile r26-build.py
+        cp r26-build.py "$out/"
+        input="$GITHUB_WORKSPACE/r26-input"
+        manifest="$input/ai-staged.json"; xml="$input/floating_feature.xml"
+        # Keep original Samsung SDHMS and framework. Search native policy locations for targeted diagnosis only.
+        cleanup() { sudo umount rebuilt-mount 2>/dev/null || true; sudo umount orig-mount 2>/dev/null || true; }
+        trap cleanup EXIT
+        for part in system product; do
+          echo "::group::Rebuild $part with original labels and permissions"
+          sudo mount -t erofs -o loop,ro,nosuid,nodev,noexec "parts/$part.img" orig-mount
+          if [[ "$part" == system ]]; then
+            sudo python3 - <<'PY_SSRM' > "$out/native-policy-locations.json"
+        import json,zipfile,hashlib,re
+        from pathlib import Path
+        root=Path('orig-mount')
+        apks=[p for p in root.rglob('SamsungDeviceHealthManagerService.apk') if p.is_file() and not p.is_symlink()]; assert len(apks)==1
+        p=apks[0]; assert hashlib.sha256(p.read_bytes()).hexdigest()=='aef04fbb6364ebfcb66a67de9f52a93d7bb9d00f88c4884cd6486ed76b165254'
+        with zipfile.ZipFile(p) as z:
+            names=[n for n in z.namelist() if re.search(r'(?i)siop|ssrm|dvfs|thermal',n)]
+            strings=set()
+            for n in z.namelist():
+                if not re.fullmatch(r'classes(?:[2-9]|[1-9][0-9]+)?\.dex',n):continue
+                for s in re.findall(rb'[ -~]{5,240}',z.read(n)):
+                    if re.search(rb'(?i)siop_|ssrm_|/vendor/etc/|/system/etc/|/odm/etc/|/product/etc/|thermal.*\.xml',s):strings.add(s.decode('ascii'))
+        files=[str(p.relative_to(root)) for p in root.rglob('*') if p.is_file() and re.search(r'(?i)siop|ssrm|dvfs|thermal',p.name)]
+        print(json.dumps({'native_apk_unchanged':True,'resource_names':sorted(names),'dex_strings_not_callsite_proof':sorted(strings),'system_policy_files':sorted(files),'ssrm_fixed':False},indent=2))
+        PY_SSRM
+          fi
+          sudo tar --format=pax --numeric-owner --xattrs --xattrs-include='*' --acls -C orig-mount -cf - . | python3 r26-build.py tar "$part" "$manifest" "$xml" > "$part.tar"
+          built=false
+          for cluster in 4096 65536 262144; do
+            rm -f "new/$part.img"
+            if mkfs.erofs -zlz4hc,9 -C "$cluster" --tar=f "new/$part.img" "$part.tar" && [[ $(stat -c %s "new/$part.img") -le $(stat -c %s "parts/$part.img") ]]; then
+              if engine/prebuilts/erofs-utils/fsck.erofs "new/$part.img" && sudo mount -t erofs -o loop,ro,nosuid,nodev,noexec "new/$part.img" rebuilt-mount; then
+                if sudo python3 r26-build.py verify "$part" orig-mount rebuilt-mount "$manifest" "$xml" "parts/$part.img" "new/$part.img" "$out/$part-image.json"; then built=true; sudo umount rebuilt-mount; break; fi
+                sudo umount rebuilt-mount
+              fi
+            fi
+          done
+          [[ "$built" == true ]] || { echo "Rebuild verification blocked: $part" >&2; exit 1; }
+          sudo umount orig-mount
+          rm "$part.tar"
+          echo "::endgroup::"
+        done
+        python3 r26-build.py super super.img parts new "$out/super-build.json"
+        rm -rf parts new
+        mkdir readback
+        engine/prebuilts/android-tools/lpunpack super.img readback
+        python3 r26-build.py readback readback "$out/super-build.json"
+        rm -rf readback
+        python3 - <<'PY_RESULT'
+        import json,os
+        from pathlib import Path
+        out=Path(os.environ['GITHUB_WORKSPACE'])/'r26-report'
+        r={'super_created':True,'system_and_product_rebuilt':True,'retained_file_content_ownership_mode_xattrs_verified':True,'independent_lpunpack_readback':True,'kernel_recompiled':False,'boot_candidates_reused_unchanged':True,'native_sdhms_preserved':True,'ssrm_fixed':False,'display_fixed':False,'avb_verified':False,'flashable':False,'runtime_verified':False,'remaining_blockers':['Original port SDHMS policy loading unresolved; no thermal changes','Boot and vendor_boot still unsigned; original device AVB/partition acceptance unverified','Display overlay idmap and runtime unverified','No installer generated; no device test']}
+        (out/'R26-result.json').write_text(json.dumps(r,indent=2)+'\n'); print(json.dumps(r,indent=2))
+        PY_RESULT
+    - name: Compress actual candidate image only when requested
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r26-report"; mkdir -p "$out"
+        work="$RUNNER_TEMP/r26"; mkdir -p "$work"; cd "$work"
+        test -s super.img
+        test -s "$out/R26-result.json"
+        mkdir -p "$GITHUB_WORKSPACE/r26-images"
+        zstd -T2 -3 --no-progress super.img -o "$GITHUB_WORKSPACE/r26-images/super.REVIEW-NOT-FLASHABLE.img.zst"
+        (cd "$GITHUB_WORKSPACE/r26-images"; sha256sum *.zst > SHA256SUMS.txt)
+      if: ${{ inputs.upload_review_image }}
+    - name: Upload actual non-flashable candidate image (optional)
+      if: ${{ inputs.upload_review_image }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R26-SUPER-REVIEW-NOT-FLASHABLE
+        path: r26-images/
+        compression-level: 0
+        retention-days: 3
+        if-no-files-found: error
+    - name: Record real build outcome and hashes
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p r26-report
+        if [[ ! -f r26-report/R26-result.json ]]; then
+          printf '%s\n' '{"super_created_and_verified":false,"flashable":false,"ssrm_fixed":false,"reason":"Build or integrity gate failed; see job log and partial reports"}' > r26-report/R26-result.json
+        fi
+        (cd r26-report; find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt; sha256sum -c SHA256SUMS.txt)
+        cat r26-report/R26-result.json >> "$GITHUB_STEP_SUMMARY"
+      if: ${{ always() }}
+    - name: Upload small build result
+      if: ${{ always() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R26-BUILD-RESULT-NOT-FLASHABLE
+        path: r26-report/
+        retention-days: 7
+        if-no-files-found: error
