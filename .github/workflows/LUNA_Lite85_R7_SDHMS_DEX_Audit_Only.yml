@@ -1,0 +1,129 @@
+name: LUNA Lite 8.5 R7 - SDHMS DEX audit only
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+    - name: Inspect exact donor SDHMS without modifying APK
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r7-report"; mkdir -p "$out"
+        printf '%s\n' 'R7: read-only SDHMS DEX audit. NOT FLASHABLE. No APK or firmware changes.' > "$out/README.txt"
+        work="$RUNNER_TEMP/r7"; mkdir -p "$work"; cd "$work"
+        sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+        bt="$sdk/build-tools/36.0.0"
+        if [[ ! -x "$bt/dexdump" || ! -x "$bt/apksigner" ]]; then "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'build-tools;36.0.0'; fi
+        test -x "$bt/dexdump"; test -x "$bt/aapt2"
+        sudo apt-get update -qq; sudo apt-get install -y -qq lz4 e2fsprogs
+        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        python3 -c 'import shutil; assert shutil.disk_usage(".").free >= 30*2**30, "Need 30 GiB free"'
+        git init engine
+        git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+        git -C engine fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+        git -C engine checkout --detach FETCH_HEAD
+        test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+        cp engine/objectives/m14x/m14x.sh "$out/m14-config.txt"
+        cp engine/recore/_device_patches/_target_patches.sh "$out/target-patches.txt"
+        chmod +x engine/prebuilts/samloader/samloader engine/prebuilts/android-tools/{lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+        cat > extract.py <<'PY_EXTRACT'
+        import sys, zipfile, tarfile, shutil
+        from pathlib import Path
+        fw,out=map(Path,sys.argv[1:3]); build=sys.argv[3]; stock=sys.argv[4]=='stock'
+        wanted={'super.img.lz4'}|({'vendor_boot.img.lz4','boot.img.lz4','dtbo.img.lz4'} if stock else set()); found=set()
+        with zipfile.ZipFile(fw) as z:
+            aps=[i for i in z.infolist() if Path(i.filename).name.startswith('AP_'+build) and i.filename.endswith(('.tar','.tar.md5'))]
+            assert len(aps)==1,'Unique exact firmware AP missing'
+            with z.open(aps[0]) as f,tarfile.open(fileobj=f,mode='r|*') as t:
+                for m in t:
+                    name=Path(m.name).name
+                    if not m.isfile() or name not in wanted:continue
+                    assert name not in found,'Duplicate '+name
+                    dst=out if name=='super.img.lz4' else out.parent/name
+                    with t.extractfile(m) as s,dst.open('xb') as d:shutil.copyfileobj(s,d,8*1024**2)
+                    assert dst.stat().st_size==m.size,'Truncated '+name
+                    found.add(name)
+        assert found==wanted,'Missing: '+str(wanted-found)
+        PY_EXTRACT
+        cat > audit.py <<'PY_AUDIT'
+        import hashlib,json,re,subprocess,sys,tempfile,zipfile
+        from pathlib import Path
+        EXPECTED='aef04fbb6364ebfcb66a67de9f52a93d7bb9d00f88c4884cd6486ed76b165254'
+        CERT='34df0e7a9f1cf1892e45c056b4973cd81ccf148a4050d11aea4ac5a65f900a42'
+        ASSETS={'assets/siop_default': '815a2450a7727f78f80258aa58445fbfa2f5df2193d5494f521efe4434da78d3', 'assets/siop_model': '52dd385c972c857c543bee9849f8cfcd4836c9a39e80ddc72f3a187a10ab1e04', 'assets/ssrm_default': 'e493320c4bcc5cc75b1e43c4da0c27437b13868bd4322a5f0f4a3d5a5b2072d6'}
+        TOKENS=re.compile(r'SYSTEM_CONFIG_SIOP_POLICY_FILENAME|siop_model|siop_default|ssrm_default|AES/CBC|SecretKeySpec|IvParameterSpec|SHA-256|siop_m14x|siop_r11s|LTB_SENSOR|SSRM.{0,24}(warning|error|exception)',re.I)
+        def digest(b): return hashlib.sha256(b).hexdigest()
+        def scan(lines):
+            # dexdump prints class and method names before disassembled instructions.
+            cls=''; method=''; hits=[]; recent=[]; pending=[]
+            for i,line in enumerate(lines,1):
+                line=line.rstrip('\n')
+                if 'Class descriptor' in line: cls=line.strip(); method=''
+                if re.match(r'^\s*name\s*:',line): method=line.strip()
+                for h in pending[:]:
+                    if i<=h['line']+12: h['following'].append(line)
+                    else: pending.remove(h)
+                if TOKENS.search(line) and len(hits)<400:
+                    h={'line':i,'class':cls,'method':method,'preceding':recent[-12:], 'match':line,'following':[]}; hits.append(h); pending.append(h)
+                recent=(recent+[line])[-12:]
+            return hits
+
+        def main():
+            apk,bt,out=map(Path,sys.argv[1:4]); out.mkdir(parents=True,exist_ok=True)
+            mode=sys.argv[4] if len(sys.argv)>4 else 'donor'; assert mode in ('donor','assembled')
+            apkhash=digest(apk.read_bytes())
+            if mode=='donor' and apkhash!=EXPECTED: raise RuntimeError('Wrong donor APK hash: '+apkhash)
+            def cmd(name,args):
+                p=subprocess.run([str(bt/name),*map(str,args)],capture_output=True,text=True,errors='replace'); (out/(name+'.txt')).write_text(p.stdout+p.stderr); p.check_returncode();return p.stdout
+            sig=cmd('apksigner',['verify','--print-certs',apk]); certs=re.findall(r'certificate SHA-256 digest:\s*([0-9a-fA-F]+)',sig); assert certs,'No signing cert found'
+            badging=cmd('aapt2',['dump','badging',apk]); assert "package: name='com.sec.android.sdhms'" in badging,'Wrong package'
+            with zipfile.ZipFile(apk) as z, tempfile.TemporaryDirectory() as td:
+                assert z.testzip() is None; names=z.namelist(); assert len(names)==len(set(names))
+                assets={n:{'sha256':digest(z.read(n)),'matches_R2_donor':digest(z.read(n))==h} for n,h in ASSETS.items() if n in names}
+                dex=[n for n in names if re.fullmatch(r'classes(?:[2-9]|[1-9][0-9]+)?\.dex',n)]; assert dex,'No DEX in APK'
+                if mode=='donor': assert len(assets)==len(ASSETS) and all(x['matches_R2_donor'] for x in assets.values()),'R2 asset mismatch'
+                results={}
+                for n in dex:
+                    p=Path(td)/n;p.write_bytes(z.read(n)); dump=Path(td)/(n+'.txt')
+                    with dump.open('w') as f: subprocess.run([str(bt/'dexdump'),'-d',str(p)],stdout=f,stderr=subprocess.PIPE,check=True)
+                    with dump.open(errors='replace') as f: results[n]=scan(f)
+                (out/'R7-method-evidence.json').write_text(json.dumps(results,indent=2))
+                report={'mode':mode,'apk_sha256':apkhash,'matches_R2_donor':apkhash==EXPECTED,'certs':certs,'matches_R2_samsung_cert':CERT in [c.lower() for c in certs],'assets':assets,'dex_files':dex,'method_hits':{n:len(v) for n,v in results.items()},'parser_verified':False,'ssrm_fixed':False,'apk_modified':False,'rom_created':False,'flashable':False,'notes':'Static instruction excerpts only. Need review exact key derivation, asset selection, parser and framework calls. Donor is not proof of assembled ROM. No APK modification or signature bypass.'}
+                (out/'R7-decision.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+        if __name__=='__main__': main()
+
+        PY_AUDIT
+        python3 -m py_compile extract.py audit.py
+        engine/prebuilts/samloader/samloader download --model SM-S711B --region INS --version S711BXXSIGZH9/S711BODMIGZH9/S711BXXSIGZH9/S711BXXSIGZH9 -o firmware.zip
+        python3 extract.py firmware.zip super.img.lz4 S711BXXSIGZH9 donor
+        rm firmware.zip
+        lz4 -d super.img.lz4 super.img; rm super.img.lz4
+        if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then engine/prebuilts/android-tools/simg2img super.img super.raw; rm super.img; mv super.raw super.img; fi
+        mkdir parts tree
+        engine/prebuilts/android-tools/lpunpack super.img parts; rm super.img
+        for p in parts/*.img; do
+          name=$(basename "$p" .img)
+          case "$name" in system|system_a|system_b) ;; *) rm "$p"; continue;; esac
+          [[ $(stat -c %s "$p") -gt 4096 ]] || { rm "$p"; continue; }
+          mkdir "tree/$name"
+          if [[ $(od -An -tx1 -j1024 -N4 "$p" | tr -d ' \n') == e2e1f5e0 ]]; then engine/prebuilts/erofs-utils/fsck.erofs --extract="tree/$name" "$p"
+          elif [[ $(od -An -tx1 -j1080 -N2 "$p" | tr -d ' \n') == 53ef ]]; then debugfs -R "rdump / tree/$name" "$p"
+          else echo "Unsupported partition format"; exit 1; fi
+          rm "$p"
+        done
+        mapfile -d '' apks < <(find tree -type f -name SamsungDeviceHealthManagerService.apk -print0)
+        test "${#apks[@]}" = 1
+        python3 audit.py "${apks[0]}" "$bt" "$out" donor
+        printf '%s\n' 'Audit complete. Parser still requires review. NOT FLASHABLE.' > "$out/status.txt"
+    - name: Upload read-only report
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R7-SDHMS-DEX-NOT-FLASHABLE
+        path: r7-report/
+        if-no-files-found: error
+        retention-days: 7
