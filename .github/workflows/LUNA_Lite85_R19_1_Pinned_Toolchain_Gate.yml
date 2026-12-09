@@ -1,0 +1,399 @@
+name: LUNA Lite 8.5 R19.1 - paired vibrator candidate and provider gate
+'on':
+  workflow_dispatch:
+    inputs:
+      recore_url:
+        description: Original ReCoreUI M14 ZIP
+        required: true
+        type: string
+        default: https://huggingface.co/datasets/Abhinav2654/RecoreUI-Revamp/resolve/main/releases/m14x/ReCore-Revamp_8.5_SM-M146B_signed.zip
+permissions:
+  contents: read
+jobs:
+  kernel_pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+    - name: Build exact R17 kernel and both vibrator modules
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r19-kernel-report"
+        mkdir -p "$out"
+        printf '%s\n' 'EXPERIMENTAL SOURCE BUILD ONLY. NOT FLASHABLE. No boot image, root injection or ROM publication.' > "$out/README.txt"
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq build-essential bc bison flex libssl-dev libelf-dev dwarves rsync cpio kmod device-tree-compiler lz4 libncurses-dev python3 zstd
+        work="$RUNNER_TEMP/r19-hunter"
+        mkdir -p "$work"; cd "$work"
+        git init kernel
+        git -C kernel remote add origin https://github.com/devhunter1/android_kernel_samsung_s5e8535.git
+        git -C kernel fetch --depth=1 origin 906601a25962356b037817ed5deaa483b44b9233
+        git -C kernel checkout --detach FETCH_HEAD
+        test "$(git -C kernel rev-parse HEAD)" = 906601a25962356b037817ed5deaa483b44b9233
+        cd kernel
+        cp COPYING "$out/KERNEL-COPYING.txt"
+        git rev-parse HEAD > "$out/source-commit.txt"
+        git ls-files > "$out/source-paths.txt"
+        python3 - "$out" <<'PY_GATE'
+        import pathlib,re,sys
+        out=pathlib.Path(sys.argv[1]); cfg=pathlib.Path('arch/arm64/configs/m14x_defconfig')
+        assert cfg.is_file(),'M14 config absent'
+        s=cfg.read_text(); (out/'m14x-source-defconfig.txt').write_text(s)
+        paths=(out/'source-paths.txt').read_text().splitlines()
+        rootpaths=[p for p in paths if re.search(r'(^|/)(kernelsu(?:-next)?|sukisu(?:-ultra)?|susfs|apatch|magisk)(/|$)',p,re.I)]
+        (out/'root-paths.txt').write_text('\n'.join(rootpaths)+'\n')
+        assert not rootpaths,'Unexpected root-related tracked source paths; manual review required'
+        assert re.search(r'^CONFIG_SECURITY_SELINUX=y$',s,re.M),'SELinux absent'
+        PY_GATE
+        # Verify the immutable official AOSP Git tree before executing any downloaded tool.
+        # Gitiles can regenerate the tar/gzip wrapper: a previous archive hash is diagnostic, not a content trust anchor.
+        mkdir -p "$work/clang"
+        curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 --output "$work/clang.tar.gz" 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f3480869e8aea2016f5c9263a2c73f3c467cc731/clang-r450784d.tar.gz'
+        sha256sum "$work/clang.tar.gz" > "$out/toolchain-archive.sha256"
+        python3 - "$work/clang.tar.gz" "$work/clang" "$out" <<'PY_TOOLCHAIN'
+        import hashlib, json, os, pathlib, stat, sys, tarfile
+        archive, root, out = map(pathlib.Path, sys.argv[1:4])
+        expected = '12362e20aad2323231ad6031de145fbbcc533df5'
+        previous_archive = '3634c11938e1c179f76b9777accf881abbfb47b6ed57d9c18dc7bd4f38a1b3a6'
+        # Git object identities cover filenames, file bytes, executable modes and symlink targets.
+        def oid(kind, data):
+            h = hashlib.sha1(usedforsecurity=False)
+            h.update(kind + b' ' + str(len(data)).encode() + b'\0'); h.update(data)
+            return h.digest()
+        def blob(path, size):
+            h = hashlib.sha1(usedforsecurity=False)
+            h.update(b'blob ' + str(size).encode() + b'\0')
+            sha = hashlib.sha256()
+            with path.open('rb') as f:
+                for chunk in iter(lambda: f.read(1024*1024), b''):
+                    h.update(chunk); sha.update(chunk)
+            return h.digest(), sha.hexdigest()
+        rows=[]
+        def tree(folder):
+            entries=[]
+            for p in folder.iterdir():
+                name=os.fsencode(p.name); st=p.lstat(); is_dir=False
+                if stat.S_ISLNK(st.st_mode):
+                    data=os.fsencode(os.readlink(p)); ident=oid(b'blob',data); mode=b'120000'
+                    rows.append({'path':str(p.relative_to(root)), 'mode':'120000','sha256':hashlib.sha256(data).hexdigest()})
+                elif stat.S_ISDIR(st.st_mode):
+                    ident, n=tree(p)
+                    if not n: continue
+                    mode=b'40000'; is_dir=True
+                elif stat.S_ISREG(st.st_mode):
+                    mode=b'100755' if st.st_mode & stat.S_IXUSR else b'100644'
+                    ident,sha=blob(p,st.st_size)
+                    rows.append({'path':str(p.relative_to(root)), 'mode':mode.decode(),'sha256':sha})
+                else: raise ValueError(f'Unexpected file type: {p}')
+                entries.append((name+(b'/' if is_dir else b''), mode+b' '+name+b'\0'+ident))
+            entries.sort(key=lambda t:t[0])
+            return oid(b'tree',b''.join(v for _,v in entries)),len(entries)
+        with archive.open('rb') as f: archive_sha=hashlib.file_digest(f,'sha256').hexdigest()
+        with tarfile.open(archive,'r:gz') as tar:
+            tar.extractall(root, filter='data')
+        actual=tree(root)[0].hex()
+        report={'source_commit':'f3480869e8aea2016f5c9263a2c73f3c467cc731', 'expected_git_tree':expected,'actual_git_tree':actual,'tree_matches':actual==expected,'archive_sha256':archive_sha,'matches_R17_archive_sha256':archive_sha==previous_archive,'files':len(rows),'flashable':False}
+        (out/'toolchain-integrity.json').write_text(json.dumps(report,indent=2)+'\n')
+        (out/'toolchain-file-sha256.json').write_text(json.dumps(sorted(rows,key=lambda x:x['path']),indent=2)+'\n')
+        if actual!=expected: raise SystemExit('Pinned official toolchain tree mismatch; compiler will not run')
+        print(json.dumps(report,indent=2))
+        PY_TOOLCHAIN
+        rm "$work/clang.tar.gz"
+        export PATH="$work/clang/bin:$PATH"
+        test "$(command -v clang)" = "$work/clang/bin/clang"
+        clang --version > "$out/toolchain-version.txt"
+        grep -Fq 'Android (8490178, based on r450784d) clang version 14.0.6 (https://android.googlesource.com/toolchain/llvm-project 4c603efb0cca074e9238af8b4106c30add4418f6)' "$out/toolchain-version.txt"
+        export ARCH=arm64 LLVM=1 LLVM_IAS=1 TARGET_SOC=s5e8535 PLATFORM_VERSION=13 ANDROID_MAJOR_VERSION=t DTC_FLAGS='-@' DEPMOD=depmod
+        make m14x_defconfig 2>&1 | tee "$out/configure.log"
+        make olddefconfig 2>&1 | tee -a "$out/configure.log"
+        cp .config "$out/resolved-config.txt"
+        printf '%s  %s\n' 3f22a22142d1fac3f10b81993ffa64666c4053c00e0994668c44e69ae4172b3a .config | sha256sum -c
+        python3 - "$out" <<'PY_CONFIG'
+        import re,sys,json,pathlib
+        out=pathlib.Path(sys.argv[1]);s=pathlib.Path('.config').read_text(); root=[x for x in s.splitlines() if re.match(r'CONFIG_(?:KSU|KERNELSU|SUSFS|APATCH|MAGISK|SUKISU)[A-Z0-9_]*=(?:y|m)$',x)]
+        keys=['CONFIG_SECURITY_SELINUX','CONFIG_SECURITY_SELINUX_DEVELOP','CONFIG_MODVERSIONS','CONFIG_MODULE_SIG','CONFIG_MODULE_SIG_FORCE','CONFIG_DRM_SAMSUNG_DPU','CONFIG_DRM_SAMSUNG_HIBERNATION','CONFIG_DRM_SAMSUNG_HIBERNATION_EARLY_WAKEUP','CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL','CONFIG_ZRAM','CONFIG_ZRAM_WRITEBACK','CONFIG_THERMAL']
+        r={'target':'SM-M146B','source':'Hunter lineage-23.2','flashable':False,'runtime_rootless_verified':False,'runtime_selinux_verified':False,'vendor_abi_verified':False,'enabled_root_options':root,'config':{k:next((x for x in s.splitlines() if x.startswith(k+'=') or x=='# '+k+' is not set'),'absent') for k in keys}}
+        (out/'config-audit.json').write_text(json.dumps(r,indent=2)+'\n')
+        assert not root,'Root configuration enabled'
+        assert 'CONFIG_SECURITY_SELINUX=y' in s.splitlines(),'SELinux missing'
+        PY_CONFIG
+        # Compile a real kernel and its modules; no repack into boot.img or flashable zip.
+        make -j"$(nproc)" Image modules 2>&1 | tee "$out/build.log"
+        test -s arch/arm64/boot/Image
+        test -s Module.symvers
+        make -s kernelrelease > "$out/kernel-release.txt"
+        cp Module.symvers "$out/Module.symvers"
+        printf '%s  %s\n' 01ed96c97ab6103b2ede6ceaf3e98e0b9be305685ee64bf208e4dbf6d80ab5d1 Module.symvers | sha256sum -c
+
+        # R1 did not retain the built module. Do not patch CRCs or force module loads.
+        test "$(grep -c '^CONFIG_DC_VIBRATOR=m$' .config)" = 1
+        module=drivers/vibrator/dc/dc_vibrator.ko
+        test -s "$module"
+        modinfo "$module" > "$out/dc-vibrator-modinfo.txt"
+        modprobe --dump-modversions "$module" > "$out/dc-vibrator-versions.txt"
+        python3 - "$out" <<'PY_CRC'
+        import pathlib,sys,json,collections
+        out=pathlib.Path(sys.argv[1]); providers=collections.defaultdict(set)
+        for l in pathlib.Path('Module.symvers').read_text().splitlines():
+            f=l.split()
+            if len(f)>=3: providers[f[1]].add(int(f[0],16))
+        req={}
+        for l in (out/'dc-vibrator-versions.txt').read_text().splitlines():
+            f=l.split(); assert len(f)==2,l; req[f[1]]=int(f[0],16)
+        assert req,'No modversions found'
+        bad=[s for s,c in req.items() if providers.get(s)!= {c}]
+        prior={'sec_vibrator_unregister':0x05d5732d,'sec_vibrator_register':0xa2c9b8ac}
+        match={s:req.get(s)==c for s,c in prior.items()}
+        status={'required_symbols':len(req),'mismatches_or_ambiguous':bad,'matches_R2_hunter_two_symbols':match,'rootless_runtime_verified':False,'all_other_vendor_modules_rechecked':False,'boot_verified':False,'rom_created':False}
+        (out/'dc-vibrator-result.json').write_text(json.dumps(status,indent=2))
+        assert not bad and all(match.values()),'Replacement not confirmed against rebuilt exports and prior Hunter CRCs'
+        PY_CRC
+        # Extract both provider and consumer from this exact build; no forced CRC edits.
+        mkdir -p "$out/candidates"
+        mapfile -t sec < <(find drivers -type f -name sec_vibrator.ko)
+        test "${#sec[@]}" -eq 1
+        cp "${sec[0]}" "$out/candidates/sec_vibrator.ko"
+        cp "$module" "$out/candidates/dc_vibrator.ko"
+        cp arch/arm64/boot/Image "$out/candidates/Hunter-M14-Image.NOT-FLASHABLE"
+        for m in sec_vibrator dc_vibrator; do
+          modinfo "$out/candidates/$m.ko" > "$out/$m.modinfo.txt"
+          modprobe --show-modversions "$out/candidates/$m.ko" > "$out/$m.imports.txt"
+        done
+        modprobe --show-exports "$out/candidates/sec_vibrator.ko" > "$out/sec_vibrator.exports.txt"
+        python3 - "$out" <<'PY_PAIR'
+        import pathlib,sys,json,re,collections
+        p=pathlib.Path(sys.argv[1])
+        def versions(f):
+         d=collections.defaultdict(set)
+         for line in f.read_text().splitlines():
+          m=re.fullmatch(r'\s*(0x[0-9a-fA-F]+)\s+(\S+)\s*',line)
+          if m:d[m[2]].add(int(m[1],16))
+         return d
+        sv=collections.defaultdict(set)
+        for line in (p/'Module.symvers').read_text().splitlines():
+         a=line.split()
+         if len(a)>=3:sv[a[1]].add(int(a[0],16))
+        sec=versions(p/'sec_vibrator.imports.txt');dc=versions(p/'dc_vibrator.imports.txt');exports=versions(p/'sec_vibrator.exports.txt')
+        bad={m:[n for n,c in req.items() if sv.get(n)!=c or len(c)!=1] for m,req in [('sec',sec),('dc',dc)]}
+        linked={n: dc.get(n)==exports.get(n)==sv.get(n) and bool(dc.get(n)) for n in ('sec_vibrator_register','sec_vibrator_unregister')}
+        result={'sec_imports':len(sec),'dc_imports':len(dc),'sec_exports':len(exports),'bad':bad,'pair_link':linked,'rom_created':False,'boot_verified':False}
+        (p/'pair-result.json').write_text(json.dumps(result,indent=2))
+        assert sec and dc and exports and not any(bad.values()) and all(linked.values()),result
+        PY_PAIR
+        (cd "$out/candidates"; sha256sum Hunter-M14-Image.NOT-FLASHABLE dc_vibrator.ko sec_vibrator.ko > SHA256SUMS.txt)
+        echo 'PAIR_STATIC_PASS; actual retained providers and boot still require validation; not flashable.' > "$out/status.txt"
+    - name: Upload kernel diagnostics and raw paired candidate if gate passed
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R19.1-KERNEL-PAIR-NOT-FLASHABLE
+        path: r19-kernel-report/
+        if-no-files-found: error
+        retention-days: 7
+  provider_gate:
+    runs-on: ubuntu-24.04
+    needs: kernel_pair
+    timeout-minutes: 150
+    steps:
+    - name: Fetch exact paired candidates
+      uses: actions/download-artifact@v4
+      with:
+        name: LUNA-LITE85-R19.1-KERNEL-PAIR-NOT-FLASHABLE
+        path: r19-kernel-input
+    - name: Inspect original port and substitute pair in analysis only
+      shell: bash
+      env:
+        RECORE_URL: ${{ inputs.recore_url }}
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r19-provider-report"; mkdir -p "$out"
+        echo 'R19 isolated provider validation. NOT FLASHABLE. No ROM output.' > "$out/README.txt"
+        work="$RUNNER_TEMP/r19-provider-work"; mkdir -p "$work"; cd "$work"
+        sudo apt-get update -qq; sudo apt-get install -y -qq e2fsprogs kmod lz4 zstd xz-utils acl
+        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        python3 -c 'import shutil; assert shutil.disk_usage(".").free >= 25*2**30, "Need 25 GiB free"'
+        git init engine
+        git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+        git -C engine fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+        git -C engine checkout --detach FETCH_HEAD
+        test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+        chmod +x engine/prebuilts/android-tools/{lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+        [[ "$RECORE_URL" == https://* ]]
+        curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --output original.zip "$RECORE_URL"
+        python3 - <<'PY_EXTRACT'
+        import zipfile,shutil
+        from pathlib import Path
+        with zipfile.ZipFile('original.zip') as z:
+            entries=[i for i in z.infolist() if Path(i.filename).name=='super.img' and not i.is_dir()]
+            assert len(entries)==1,'Expected unique super.img'
+            with z.open(entries[0]) as s,open('super.img','xb') as d:shutil.copyfileobj(s,d,8*1024**2)
+        PY_EXTRACT
+        python3 - "$out" <<'PY_BOOT'
+        import zipfile,hashlib,json,sys
+        from pathlib import Path
+        with zipfile.ZipFile('original.zip') as z:
+            rows=[]
+            for i in z.infolist():
+                if Path(i.filename).name in ('boot.img','init_boot.img','vendor_boot.img','dtbo.img','vbmeta.img','vendor_kernel_boot.img') and not i.is_dir():
+                    with z.open(i) as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+                    rows.append({'path':i.filename,'size':i.file_size,'sha256':digest})
+            (Path(sys.argv[1])/'original-boot-chain.json').write_text(json.dumps({'entries':rows,'kernel_modified':False,'rootless_verified':False},indent=2))
+        PY_BOOT
+        python3 - <<'PY_VENDOR'
+        import zipfile,hashlib,pathlib
+        with zipfile.ZipFile('original.zip') as z:
+            matches=[i for i in z.infolist() if pathlib.Path(i.filename).name=='vendor_boot.img' and not i.is_dir()]
+            assert len(matches)==1
+            b=z.read(matches[0]);assert hashlib.sha256(b).hexdigest()=='af4821bccb312c0a7b2e628ddea807d2150e9dc5ee3de219a03c075b93ff12d2'
+            pathlib.Path('vendor_boot.img').write_bytes(b)
+        PY_VENDOR
+        cand="$GITHUB_WORKSPACE/r19-kernel-input"
+        test -s "$cand/pair-result.json"
+        (cd "$cand/candidates"; sha256sum -c SHA256SUMS.txt)
+        printf '%s  %s\n' 01ed96c97ab6103b2ede6ceaf3e98e0b9be305685ee64bf208e4dbf6d80ab5d1 "$cand/Module.symvers" | sha256sum -c
+        cat > module-audit.py <<'PY_AUDIT'
+        import pathlib as pl, json, subprocess as sp, re, struct, gzip, hashlib, collections, sys, shutil
+        P=pl.Path
+
+        def sha(p):
+            with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+        def run(*a):
+            p=sp.run(list(map(str,a)),capture_output=True,text=True,errors='replace');return p.returncode,p.stdout,p.stderr
+        pat=re.compile(r'\.ko(?:\.(?:xz|gz|zst))?$')
+        def modfile(p):return p.is_file() and not p.is_symlink() and pat.search(p.name)
+        def parse_cpio(data,dest):
+            pos=0; files=0; archives=0; active=False; seen=set()
+            while pos<len(data):
+                while pos<len(data) and data[pos]==0:pos+=1
+                if pos==len(data):break
+                start=pos
+                if pos+110>len(data) or data[pos:pos+6] not in (b'070701',b'070702'):raise ValueError(f'bad CPIO header at {pos}')
+                hdr=data[pos:pos+6]; h=data[pos+6:pos+110]
+                if not re.fullmatch(b'[0-9a-fA-F]{104}',h):raise ValueError(f'malformed CPIO at offset {pos}: {data[pos:pos+32].hex()}')
+                v=[int(h[i:i+8],16) for i in range(0,104,8)]; pos+=110; n=v[11]; size=v[6]
+                if not n or pos+n>len(data) or data[pos+n-1]!=0:raise ValueError('bad name')
+                name=data[pos:pos+n-1].decode('utf8'); pos=(pos+n+3)&~3
+                if pos+size>len(data):raise ValueError('truncated data')
+                payload=data[pos:pos+size];pos=(pos+size+3)&~3
+                if hdr==b'070702' and sum(payload)&0xffffffff!=v[12]:raise ValueError('CPIO CRC mismatch')
+                if name=='TRAILER!!!':
+                    if size:raise ValueError('bad trailer')
+                    archives+=1;active=False;continue
+                active=True;q=P(name)
+                if q.is_absolute() or '..' in q.parts:raise ValueError('unsafe path')
+                if v[1]&0o170000==0o100000 and pat.search(name):
+                    if q in seen:raise ValueError('duplicate module '+name)
+                    seen.add(q); target=dest/q;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(payload);files+=1
+            if active or not archives:raise ValueError('missing trailer')
+            return {'archives':archives,'module_count':files}
+        def ramdisk(img, dest):
+            b=img.read_bytes();assert b[:8]==b'VNDRBOOT';v,page=struct.unpack_from('<II',b,8);rs=struct.unpack_from('<I',b,24)[0];hs,ds=struct.unpack_from('<II',b,2096)
+            assert v in (3,4) and page in (2048,4096,8192,16384) and 2112<=hs<=page
+            align=lambda n:(n+page-1)//page*page
+            start=align(hs);assert start+rs<=len(b);ram=b[start:start+rs];frags=[]
+            if v==4:
+                ts,n,es=struct.unpack_from('<III',b,2112);tab=align(start+rs)+align(ds);assert es>=108 and n*es<=ts and tab+ts<=len(b)
+                for i in range(n):
+                    size,offset,typ=struct.unpack_from('<III',b,tab+i*es);assert offset+size<=len(ram);frags.append((i,typ,ram[offset:offset+size]))
+            else:frags=[(0,0,ram)]
+            result=[]
+            for i,typ,f in frags:
+                row={'fragment':i,'type':typ}
+                try:
+                    if f[:2]==b'\x1f\x8b':f=gzip.decompress(f)
+                    elif f[:4] in (b'\x02\x21\x4c\x18',b'\x04\x22\x4d\x18'):f=sp.run(['lz4','-dc'],input=f,capture_output=True,check=True).stdout
+                    elif f[:4]==b'\x28\xb5\x2f\xfd':f=sp.run(['zstd','-dc'],input=f,capture_output=True,check=True).stdout
+                    row.update(parse_cpio(f,dest/str(i)))
+                except Exception as e:
+                    row['error']=str(e)
+                    row['decoded_prefix_hex']=f[:32].hex()
+                    row['decoded_size']=len(f)
+                    shutil.rmtree(dest/str(i),ignore_errors=True)
+                result.append(row)
+            return {'sha256':sha(img),'header_version':v,'fragments':result,'all_parsed':bool(result) and all('error' not in r for r in result)}
+        def versions(raw):
+            d=collections.defaultdict(set)
+            for l in raw.splitlines():
+                m=re.fullmatch(r'\s*(0x[0-9a-fA-F]+)\s+(\S+)\s*',l)
+                if m:d[m[2]].add(int(m[1],16))
+            return d
+        def get_versions(p):
+            rc,s,e=run('modprobe','--show-modversions',p)
+            if rc:rc,s,e=run('modprobe','--dump-modversions',p)
+            return rc,versions(s),e
+
+        def evaluate(req,ref):
+            return {n:{'required':sorted(c),'available':sorted(ref.get(n,set()))} for n,c in req.items() if len(c)!=1 or ref.get(n)!=c}
+        def check(root,cand,out):
+            sv=collections.defaultdict(set);builtin=collections.defaultdict(set)
+            for l in (cand/'Module.symvers').read_text().splitlines():
+                a=l.split()
+                if len(a)>=3:
+                    c,n,provider=a[:3];sv[n].add(int(c,16))
+                    if provider=='vmlinux':builtin[n].add(int(c,16))
+            modules=[];providers=collections.defaultdict(set,{k:set(v) for k,v in builtin.items()});names=collections.Counter(); replacements=collections.Counter()
+            for p in sorted(root.rglob('*')):
+                if not modfile(p):continue
+                name=pat.sub('',p.name).replace('-','_');names[name]+=1
+                q=p
+                if name in ('dc_vibrator','sec_vibrator'):
+                    q=cand/'candidates'/f'{name}.ko';replacements[name]+=1
+                rc,req,err=get_versions(q);erc,extext,ee=run('modprobe','--show-exports',q);ex=versions(extext)
+                for n,cs in ex.items():providers[n].update(c for c in cs if c)
+                get=lambda f:run('modinfo','-F',f,q)[1].strip()
+                modules.append({'path':str(p.relative_to(root)),'name':name,'old_sha256':sha(p),'proposed_sha256':sha(q),'vermagic':get('vermagic'),'depends':get('depends'),'import_rc':rc,'export_rc':erc,'import_error':err[:250],'export_error':ee[:250],'required':req})
+            for r in modules:
+                req=r.pop('required');r['new_build_failures']=evaluate(req,sv);r['actual_provider_failures']=evaluate(req,providers)
+                r['unresolved_named_dependencies']=[n for n in r['depends'].split(',') if n and n.replace('-','_') not in names]
+                r['static_import_pass']=not r['import_rc'] and bool(req) and not r['new_build_failures'] and not r['actual_provider_failures'] and not r['unresolved_named_dependencies']
+            ram=json.loads((out/'vendor-boot-parse.json').read_text());part=(out/'partition-scan.csv').read_text().splitlines()[1:]
+            complete=ram['all_parsed'] and bool(part) and all(x.endswith(',extracted') or x.endswith(',empty_or_small') for x in part)
+            affected=[r for r in modules if r['name'] in ('dc_vibrator','sec_vibrator') or 'sec_vibrator' in r['depends'].split(',')]
+            result={'module_count':len(modules),'pass_count':sum(r['static_import_pass'] for r in modules),'replacement_locations':dict(replacements),'complete_extraction':complete,'affected_modules':affected,'duplicate_names':{k:v for k,v in names.items() if v>1},'runtime_abi_verified':False,'boot_verified':False,'rom_created':False,'modules':modules}
+            result['static_gate_pass']=bool(modules) and complete and replacements=={'dc_vibrator':1,'sec_vibrator':1} and all(r['static_import_pass'] for r in modules) and not result['duplicate_names']
+            (out/'R19-provider-audit.json').write_text(json.dumps(result,indent=2));print(json.dumps({k:v for k,v in result.items() if k!='modules'},indent=2))
+            (out/'status.txt').write_text(('STATIC_GATE_PASS_ONLY' if result['static_gate_pass'] else 'BLOCKED_OR_INCOMPLETE')+'; no ROM or boot integration.\n')
+        if __name__=='__main__':
+            mode=sys.argv[1]
+            if mode=='ramdisk':
+                r=ramdisk(P(sys.argv[2]),P(sys.argv[3]));P(sys.argv[4]).write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+            elif mode=='collect':
+                src,dst=map(P,sys.argv[2:4]);dst.mkdir(parents=True,exist_ok=True)
+                for p in src.rglob('*'):
+                    if modfile(p):
+                        q=dst/p.relative_to(src);q.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(p,q)
+            elif mode=='audit':check(*map(P,sys.argv[2:5]))
+        PY_AUDIT
+        mkdir -p module-tree
+        python3 module-audit.py ramdisk vendor_boot.img module-tree/vendor_ramdisk "$out/vendor-boot-parse.json"
+        rm vendor_boot.img
+        rm original.zip
+        if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then engine/prebuilts/android-tools/simg2img super.img super.raw; rm super.img; mv super.raw super.img; fi
+        sha256sum super.img > "$out/port-super-sha256.txt"
+        test "$(cut -d' ' -f1 "$out/port-super-sha256.txt")" = bb1969354189bc1e6a8dc39b82863208636a835120ed4835e2e8dec689f6632d
+        mkdir parts port
+        engine/prebuilts/android-tools/lpunpack super.img parts; rm super.img
+        printf '%s\n' 'partition,status' > "$out/partition-scan.csv"
+        for p in parts/*.img; do
+          name=$(basename "$p" .img)
+          if [[ $(stat -c %s "$p") -le 4096 ]]; then printf '%s,empty_or_small\n' "$name" >> "$out/partition-scan.csv"; rm "$p"; continue; fi
+          mkdir "port/$name"
+          if [[ $(od -An -tx1 -j1024 -N4 "$p" | tr -d ' \n') == e2e1f5e0 ]]; then
+            if ! engine/prebuilts/erofs-utils/fsck.erofs --extract="port/$name" "$p"; then printf '%s,extract_failed\n' "$name" >> "$out/partition-scan.csv"; rm -rf "port/$name"; rm "$p"; continue; fi
+          elif [[ $(od -An -tx1 -j1080 -N2 "$p" | tr -d ' \n') == 53ef ]]; then
+            if ! debugfs -R "rdump / port/$name" "$p"; then printf '%s,extract_failed\n' "$name" >> "$out/partition-scan.csv"; rm -rf "port/$name"; rm "$p"; continue; fi
+          else printf '%s,unknown_filesystem\n' "$name" >> "$out/partition-scan.csv"; rm -rf "port/$name"; rm "$p"; continue; fi
+          python3 module-audit.py collect "port/$name" "module-tree/$name"
+          printf '%s,extracted\n' "$name" >> "$out/partition-scan.csv"
+          rm -rf "port/$name"
+          rm "$p"
+        done
+        python3 module-audit.py audit module-tree "$cand" "$out"
+    - name: Upload provider results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R19.1-PROVIDER-GATE-NOT-FLASHABLE
+        path: r19-provider-report/
+        if-no-files-found: error
+        retention-days: 7
