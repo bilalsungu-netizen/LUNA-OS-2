@@ -1,0 +1,290 @@
+name: LUNA Lite 8.5 R12 - A16 signed SDHMS and M14 policy gate
+'on':
+  workflow_dispatch:
+    inputs:
+      recore_url:
+        description: Original ReCoreUI Revamp 8.5 M14 ZIP
+        required: true
+        type: string
+        default: https://huggingface.co/datasets/Abhinav2654/RecoreUI-Revamp/resolve/main/releases/m14x/ReCore-Revamp_8.5_SM-M146B_signed.zip
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+    - name: Evaluate signed A16 SDHMS against original port and exact M14 policy hashes
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r12-report"; mkdir -p "$out"
+        printf '%s\n' 'R12: A16 signed SDHMS candidate, M14 policy and framework gate. NOT FLASHABLE. No ROM output.' > "$out/README.txt"
+        work="$RUNNER_TEMP/r12"; mkdir -p "$work"; cd "$work"
+        sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+        bt="$sdk/build-tools/36.0.0"
+        if [[ ! -x "$bt/dexdump" || ! -x "$bt/apksigner" ]]; then "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'build-tools;36.0.0'; fi
+        test -x "$bt/dexdump"; test -x "$bt/aapt2"
+        sudo apt-get update -qq; sudo apt-get install -y -qq lz4 e2fsprogs
+        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        python3 -c 'import shutil; assert shutil.disk_usage(".").free >= 30*2**30, "Need 30 GiB free"'
+        git init engine
+        git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+        git -C engine fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+        git -C engine checkout --detach FETCH_HEAD
+        test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+        cp engine/objectives/m14x/m14x.sh "$out/m14-config.txt"
+        cp engine/recore/_device_patches/_target_patches.sh "$out/target-patches.txt"
+        chmod +x engine/prebuilts/samloader/samloader engine/prebuilts/android-tools/{lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+        cat > extract.py <<'PY_EXTRACT'
+        import sys, zipfile, tarfile, shutil
+        from pathlib import Path
+        fw,out=map(Path,sys.argv[1:3]); build=sys.argv[3]; stock=sys.argv[4]=='stock'
+        wanted={'super.img.lz4'}; found=set()
+        with zipfile.ZipFile(fw) as z:
+            aps=[i for i in z.infolist() if Path(i.filename).name.startswith('AP_'+build) and i.filename.endswith(('.tar','.tar.md5'))]
+            assert len(aps)==1,'Unique exact firmware AP missing'
+            with z.open(aps[0]) as f,tarfile.open(fileobj=f,mode='r|*') as t:
+                for m in t:
+                    name=Path(m.name).name
+                    if not m.isfile() or name not in wanted:continue
+                    assert name not in found,'Duplicate '+name
+                    dst=out if name=='super.img.lz4' else out.parent/name
+                    with t.extractfile(m) as s,dst.open('xb') as d:shutil.copyfileobj(s,d,8*1024**2)
+                    assert dst.stat().st_size==m.size,'Truncated '+name
+                    found.add(name)
+        assert found==wanted,'Missing: '+str(wanted-found)
+        PY_EXTRACT
+        cat > audit.py <<'PY_AUDIT'
+        import sys,struct,zipfile,hashlib,re,json,subprocess,shutil,xml.etree.ElementTree as ET
+        from pathlib import Path
+        STOCK=None  # A16 exact APK hash is measured, not known beforehand
+        PORT='aef04fbb6364ebfcb66a67de9f52a93d7bb9d00f88c4884cd6486ed76b165254'
+        CERT='34df0e7a9f1cf1892e45c056b4973cd81ccf148a4050d11aea4ac5a65f900a42'
+        NAME='SamsungDeviceHealthManagerService.apk'
+        KEY='SEC_FLOATING_FEATURE_SYSTEM_CONFIG_SIOP_POLICY_FILENAME'
+        def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+        def dex(b):
+            assert b[:4]==b'dex\n' and len(b)>=112,'Unsupported DEX'
+            def u(o):return struct.unpack_from('<I',b,o)[0]
+            def h(o):return struct.unpack_from('<H',b,o)[0]
+            def tab(o,n):return range(u(o+4),u(o+4)+u(o)*n,n)
+            def leb(o):
+                v=0
+                for i in range(5):
+                    x=b[o];o+=1;v|=(x&127)<<(7*i)
+                    if x<128:return v,o
+                raise ValueError('Invalid ULEB')
+            strings=[]
+            for o in tab(56,4):
+                start=leb(u(o))[1]; end=b.index(0,start);strings.append(b[start:end].decode('utf8','replace'))
+            types=[strings[u(o)] for o in tab(64,4)]
+            protos=[]
+            for o in tab(72,12):
+                p=u(o+8); args=[types[h(p+4+i*2)] for i in range(u(p))] if p else []
+                protos.append('('+''.join(args)+')'+types[u(o+4)])
+            fields=[(types[h(o)],strings[u(o+4)],types[h(o+2)]) for o in tab(80,8)]
+            methods=[(types[h(o)],strings[u(o+4)],protos[h(o+2)]) for o in tab(88,8)]
+            classes={}
+            for o in tab(96,32):
+                name=types[u(o)]; sup=u(o+8); it=u(o+12); p=u(o+24)
+                parents=([types[sup]] if sup!=0xffffffff else [])+([types[h(it+4+i*2)] for i in range(u(it))] if it else [])
+                mm=set(); ff=set()
+                if p:
+                    sizes=[]
+                    for i in range(4):n,p=leb(p);sizes.append(n)
+                    for i,n in enumerate(sizes):
+                        idx=0
+                        for _ in range(n):
+                            d,p=leb(p);idx+=d;_,p=leb(p)
+                            if i>=2:_,p=leb(p);mm.add(methods[idx][1:])
+                            else:ff.add(fields[idx][1:])
+                classes[name]=(parents,mm,ff)
+            return classes,methods,fields
+
+        def scan(p):
+            with zipfile.ZipFile(p) as z:
+                ds=[n for n in z.namelist() if re.fullmatch(r'classes(?:[2-9]|[1-9][0-9]+)?\.dex',n)]
+                return [dex(z.read(n)) for n in ds]
+        def resolve(classes,ref,kind):
+            owner,*member=ref; todo=[owner];seen=set();unknown=False
+            while todo:
+                c=todo.pop()
+                if c in seen:continue
+                seen.add(c)
+                if c not in classes:unknown=True;continue
+                parents,mm,ff=classes[c]
+                if tuple(member) in (mm if kind=='method' else ff):return 'present'
+                if kind=='method' and member[0] in ('<init>','<clinit>'):continue
+                todo.extend(parents)
+            return 'unresolved_hierarchy' if unknown else 'missing'
+        def unique(root,name):
+            items=list(root.rglob(name));assert len(items)==1,(name,items);return items[0]
+        def verify(apk,expected,bt):
+            if expected is not None:assert sha(apk)==expected,'Unexpected APK hash'
+            sig=subprocess.check_output([str(bt/'apksigner'),'verify','--print-certs',str(apk)],text=True)
+            certs=re.findall(r'certificate SHA-256 digest:\s*([a-fA-F0-9]{64})',sig)
+            assert [c.lower() for c in certs]==[CERT],'Signer mismatch'
+            return sig
+
+        def perms(root):
+            res=set()
+            for p in root.rglob('privapp-permissions*.xml'):
+                if p.parent.name!='permissions':continue
+                try:r=ET.parse(p).getroot()
+                except ET.ParseError:continue
+                for item in r.iter('privapp-permissions'):
+                    if item.get('package')=='com.sec.android.sdhms':res.update(x.get('name') for x in item.findall('permission') if x.get('name'))
+            return res
+
+
+        EXPECTED_M14 = {'siop_default': '733933fb8dfaabdfaa1f4c6b29f00452cb8d743a0497b7413a97828c64a1f432', 'siop_model': '597e550157644f0a15cef77419bed8506c5ca9471485e85e2538e493cdf72030', 'ssrm_default': '6784ecc18f0326c0599b9278fbd2865c56e3c4d58f2e6ca1f5250280ef78cb96'}
+        def policy_audit(apk):
+            result={}
+            with zipfile.ZipFile(apk) as z:
+                for name,expected in EXPECTED_M14.items():
+                    row={'expected_m14_sha256':expected,'asset_present':False,'m14_exact':False,'decryptions':{},'raw_m14_resources':[]}
+                    asset='assets/'+name
+                    if asset in z.namelist():
+                        data=z.read(asset);row['asset_present']=True
+                        for key in ('siop_m14x_s5e8535','siop_a16x_s5e8535'):
+                            item={'xml_valid':False}
+                            if len(data)>16 and (len(data)-16)%16==0:
+                                proc=subprocess.run(['openssl','enc','-d','-aes-256-cbc','-K',hashlib.sha256(key.encode()).hexdigest(),'-iv',data[:16].hex()],input=data[16:],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                                if proc.returncode==0:
+                                    try:
+                                        x=ET.fromstring(proc.stdout)
+                                        if x.tag=='siop_document':
+                                            item.update(xml_valid=True,sha256=hashlib.sha256(proc.stdout).hexdigest(),same_as_m14=hashlib.sha256(proc.stdout).hexdigest()==expected)
+                                    except ET.ParseError:pass
+                            row['decryptions'][key]=item
+                        row['m14_exact']=bool(row['decryptions'].get('siop_m14x_s5e8535',{}).get('same_as_m14'))
+                    target='siop_m14x_s5e8535' if name=='siop_model' else name
+                    for n in z.namelist():
+                        if n.startswith('res/raw') and Path(n).stem==target:
+                            row['raw_m14_resources'].append({'path':n,'sha256':hashlib.sha256(z.read(n)).hexdigest(),'same_as_m14':hashlib.sha256(z.read(n)).hexdigest()==expected})
+                    result[name]=row
+            return result
+
+        def main(stock,port,bt,out):
+            s=unique(stock,NAME);p=unique(port,NAME)
+            report={'rom_created':False,'flashable':False,'runtime_verified':False,'ssrm_fixed':False,'candidate_staged':False}
+            report['stock_apk_sha256']=sha(s);report['port_apk_sha256']=sha(p);report['candidate_source']='SM-A166B TUR A166BXXSADZH1';report['port_source']='original ReCoreUI M14';report['policy_audit']=policy_audit(s);report['m14_exact_encrypted_policy_gate']=all(v['m14_exact'] for v in report['policy_audit'].values())
+            (out/'stock-signature.txt').write_text(verify(s,STOCK,bt));(out/'port-signature.txt').write_text(verify(p,PORT,bt))
+            for label,apk in [('stock',s),('port',p)]:
+                m=subprocess.check_output([str(bt/'aapt2'),'dump','xmltree','--file','AndroidManifest.xml',str(apk)],text=True)
+                (out/(label+'-manifest.txt')).write_text(m);assert 'android.uid.system' in m and 'com.sec.android.sdhms' in m
+                if label=='stock':assert re.search(r'compileSdkVersion[^\n]*=36\b',m),'A16 candidate must target Android 16 build SDK'
+            own={};methods=[];fields=[]
+            for c,m,f in scan(s):own.update(c);methods+=m;fields+=f
+            assert own,'Stock APK has no embedded DEX; require matching deodexed source'
+            index=dict(own); jars=[]; errors=[];duplicates=set()
+            for j in sorted(port.rglob('*.jar')):
+                if j.parent.name!='framework':continue
+                try:
+                    ds=scan(j);jars.append({'path':str(j.relative_to(port)),'dex_count':len(ds)})
+                    for c,_,_ in ds:
+                        duplicates.update(index.keys() & c.keys());index.update({k:v for k,v in c.items() if k not in index})
+                except Exception as e:errors.append({'jar':str(j.relative_to(port)),'error':str(e)})
+            assert len(index)>len(own),'No framework DEX definitions available'
+            def relevant(r):return r[0] not in own and (r[0].startswith(('Lcom/samsung/','Lcom/sec/','Lcom/android/internal/')) or (r[0].startswith('Landroid/') and ('/Sem' in r[0] or '/Samsung' in r[0] or r[1].startswith(('sem','samsung')))))
+            refs=[]
+            for kind,rr in [('method',methods),('field',fields)]:
+                for r in sorted(set(rr)):
+                    if relevant(r):refs.append({'kind':kind,'owner':r[0],'name':r[1],'signature':r[2],'status':resolve(index,r,kind)})
+            missing=[r for r in refs if r['status']!='present']; assert refs,'No selected Samsung/internal references found'
+            stockperm=perms(stock);portperm=perms(port);missingperm=sorted(stockperm-portperm)
+            configs=[]
+            for f in port.rglob('floating_feature.xml'):
+                try:
+                    v=ET.parse(f).getroot().findtext('.//'+KEY)
+                    if v:configs.append({'path':str(f.relative_to(port)),'value':v})
+                except ET.ParseError:pass
+            configok=bool(configs) and all(x['value']=='siop_m14x_s5e8535' for x in configs)
+            report.update({'framework_jars':jars,'jar_errors':errors,'indexed_classes':len(index),'duplicate_classes':len(duplicates),'selected_reference_count':len(refs),'unresolved_reference_count':len(missing),'missing_stock_privapp_allowlist_entries':missingperm,'stock_allowlist_count':len(stockperm),'port_allowlist_count':len(portperm),'floating_feature':configs,'limited_static_gate_pass':not missing and not errors and not missingperm and bool(stockperm) and configok,'limitations':['DEX reference table, not reachable code analysis','All framework-directory JARs indexed, not actual classloader order; APEX/native/reflection/access checks not complete','No runtime, SELinux, thermal safety or boot validation','Exact M14 encrypted policy match is a conservative prerequisite, not proof of A16 loader behavior; raw XML alternatives require separate loader verification','No display resources modified']})
+            (out/'policy-checks.json').write_text(json.dumps(report['policy_audit'],indent=2));(out/'reference-checks.json').write_text(json.dumps(refs,indent=2));(out/'R12-result.json').write_text(json.dumps(report,indent=2))
+            # Demonstrate exact signed APK substitution in an isolated scratch directory only.
+            if report['limited_static_gate_pass'] and report['m14_exact_encrypted_policy_gate']:
+                stage=out.parent/'r12-stage';stage.mkdir(exist_ok=False);q=stage/NAME;shutil.copyfile(p,q);assert sha(q)==PORT
+                shutil.copyfile(s,q);assert sha(q)==report['stock_apk_sha256'];verify(q,report['stock_apk_sha256'],bt);shutil.rmtree(stage)
+                report['candidate_staged']=True
+                (out/'R12-result.json').write_text(json.dumps(report,indent=2))
+            print(json.dumps({k:v for k,v in report.items() if k!='framework_jars'},indent=2))
+        if __name__=='__main__':main(*map(Path,sys.argv[1:5]))
+        PY_AUDIT
+
+        python3 -m py_compile extract.py audit.py
+        for label in stock port; do
+          echo "::group::Extract $label (read only)"
+          if [[ "$label" == stock ]]; then
+            engine/prebuilts/samloader/samloader download --model SM-A166B --region TUR --version A166BXXSADZH1/A166BOXMADZH1/A166BXXSADZH1/A166BXXSADZH1 -o firmware.zip
+            python3 extract.py firmware.zip super.img.lz4 A166BXXSADZH1 stock
+            md5sum firmware.zip | tee "$out/a16-firmware-md5.txt"
+            rm firmware.zip
+            lz4 -d super.img.lz4 super.img; rm super.img.lz4
+          else
+            [[ "$RECORE_URL" == https://* ]] || exit 1
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --output original.zip "$RECORE_URL"
+            python3 - <<'PY_ZIP'
+        import zipfile,shutil
+        from pathlib import Path
+        with zipfile.ZipFile('original.zip') as z:
+            entries=[i for i in z.infolist() if Path(i.filename).name=='super.img' and not i.is_dir()]
+            assert len(entries)==1,'Expected exact original ReCoreUI ZIP with super.img'
+            with z.open(entries[0]) as s,open('super.img','xb') as d:shutil.copyfileobj(s,d,8*1024**2)
+        PY_ZIP
+            rm original.zip
+          fi
+          if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then engine/prebuilts/android-tools/simg2img super.img super.raw; rm super.img; mv super.raw super.img; fi
+          if [[ "$label" == stock ]]; then sha256sum super.img > "$out/a16-super-sha256.txt"; fi
+          mkdir parts "$label"
+          engine/prebuilts/android-tools/lpunpack super.img parts; rm super.img
+          for p in parts/*.img; do
+            name=$(basename "$p" .img)
+            case "$name" in system|system_a|system_b|product|product_a|product_b|system_ext|system_ext_a|system_ext_b) ;; *) rm "$p"; continue;; esac
+            [[ $(stat -c %s "$p") -gt 4096 ]] || { rm "$p"; continue; }
+            mkdir "$label/$name"
+            if [[ $(od -An -tx1 -j1024 -N4 "$p" | tr -d ' \n') == e2e1f5e0 ]]; then engine/prebuilts/erofs-utils/fsck.erofs --extract="$label/$name" "$p"
+            elif [[ $(od -An -tx1 -j1080 -N2 "$p" | tr -d ' \n') == 53ef ]]; then debugfs -R "rdump / $label/$name" "$p"
+            else echo "Unknown filesystem $name"; exit 1; fi
+            rm "$p"
+          done
+          rmdir parts
+          python3 - "$label" "$out" <<'PY_DISPLAY'
+        from pathlib import Path
+        import sys,json,hashlib,re
+        root,out=map(Path,sys.argv[1:]); entries=[]
+        for f in root.rglob('*'):
+            if not f.is_file() or f.is_symlink():continue
+            name=f.name.lower()
+            if re.search(r'display.*(config|power)|brightness|thermal|framework-res.*\.apk|floating_feature',name):
+                entries.append({'path':str(f.relative_to(root)),'size':f.stat().st_size,'sha256':hashlib.file_digest(f.open('rb'),'sha256').hexdigest()})
+        (out/(root.name+'-display-inventory.json')).write_text(json.dumps(entries,indent=2))
+        PY_DISPLAY
+          if [[ "$label" == stock ]]; then
+            # Keep only the signed SDHMS and permission XML for the next pass. No stock image output.
+            python3 - <<'PY_TRIM'
+        from pathlib import Path
+        import shutil
+        root=Path('stock');keep=Path('stock-min');keep.mkdir()
+        for p in root.rglob('*'):
+            if p.is_file() and not p.is_symlink() and (p.name=='SamsungDeviceHealthManagerService.apk' or (p.parent.name=='permissions' and p.name.startswith('privapp-permissions') and p.suffix=='.xml')):
+                q=keep/p.relative_to(root);q.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(p,q)
+        shutil.rmtree(root);keep.rename(root)
+        PY_TRIM
+          fi
+          echo '::endgroup::'
+        done
+        python3 audit.py stock port "$bt" "$out"
+        cp audit.py "$out/audit.py"
+        printf '%s\n' 'Static check completed. See R12-result.json for API and exact M14 policy gates. No flashable output. Runtime not verified.' > "$out/status.txt"
+      env:
+        RECORE_URL: ${{ inputs.recore_url }}
+    - name: Upload non-flashable compatibility report
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R12-A16-SDHMS-POLICY-NOT-FLASHABLE
+        path: r12-report/
+        if-no-files-found: error
+        retention-days: 7
