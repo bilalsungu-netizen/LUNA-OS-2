@@ -1,0 +1,307 @@
+name: LUNA Lite 8.5 R16 - display map and blur call verification only
+'on':
+  workflow_dispatch:
+    inputs:
+      recore_url:
+        description: Original ReCoreUI M14 ZIP
+        required: true
+        type: string
+        default: https://huggingface.co/datasets/Abhinav2654/RecoreUI-Revamp/resolve/main/releases/m14x/ReCore-Revamp_8.5_SM-M146B_signed.zip
+permissions:
+  contents: read
+jobs:
+  display:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - name: Check explicit display resource map and actual blur call sites
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r16-report"; mkdir -p "$out"
+        echo 'R16 overlay mapping and settings call audit. NOT FLASHABLE. No ROM output.' > "$out/README.txt"
+        work="$RUNNER_TEMP/r16"; mkdir -p "$work"; cd "$work"
+        sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"; bt="$sdk/build-tools/36.0.0"
+        if [[ ! -x "$bt/aapt2" || ! -x "$bt/dexdump" ]]; then "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'build-tools;36.0.0'; fi
+        sudo apt-get update -qq; sudo apt-get install -y -qq e2fsprogs
+        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        python3 -c 'import shutil; assert shutil.disk_usage(".").free >= 25*2**30, "Need 25 GiB free"'
+        git init engine
+        git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+        git -C engine fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+        git -C engine checkout --detach FETCH_HEAD
+        test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+        chmod +x engine/prebuilts/android-tools/{lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+        [[ "$RECORE_URL" == https://* ]]
+        curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --output original.zip "$RECORE_URL"
+        python3 - <<'PY_EXTRACT'
+        import zipfile,shutil
+        from pathlib import Path
+        with zipfile.ZipFile('original.zip') as z:
+            entries=[i for i in z.infolist() if Path(i.filename).name=='super.img' and not i.is_dir()]
+            assert len(entries)==1,'Expected unique super.img'
+            with z.open(entries[0]) as s,open('super.img','xb') as d:shutil.copyfileobj(s,d,8*1024**2)
+        PY_EXTRACT
+        python3 - "$out" <<'PY_BOOT'
+        import zipfile,hashlib,json,sys
+        from pathlib import Path
+        with zipfile.ZipFile('original.zip') as z:
+            rows=[]
+            for i in z.infolist():
+                if Path(i.filename).name in ('boot.img','init_boot.img','vendor_boot.img','dtbo.img','vbmeta.img','vendor_kernel_boot.img') and not i.is_dir():
+                    with z.open(i) as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+                    rows.append({'path':i.filename,'size':i.file_size,'sha256':digest})
+            (Path(sys.argv[1])/'original-boot-chain.json').write_text(json.dumps({'entries':rows,'kernel_modified':False,'rootless_verified':False},indent=2))
+        PY_BOOT
+        rm original.zip
+        if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then engine/prebuilts/android-tools/simg2img super.img super.raw; rm super.img; mv super.raw super.img; fi
+        sha256sum super.img > "$out/port-super-sha256.txt"
+        test "$(cut -d' ' -f1 "$out/port-super-sha256.txt")" = bb1969354189bc1e6a8dc39b82863208636a835120ed4835e2e8dec689f6632d
+        mkdir parts port
+        engine/prebuilts/android-tools/lpunpack super.img parts; rm super.img
+        for p in parts/*.img; do
+          name=$(basename "$p" .img)
+          case "$name" in system|system_a|system_b|product|product_a|product_b|system_ext|system_ext_a|system_ext_b|vendor|vendor_a|vendor_b|odm|odm_a|odm_b|vendor_dlkm|vendor_dlkm_a|vendor_dlkm_b|system_dlkm|system_dlkm_a|system_dlkm_b|odm_dlkm|odm_dlkm_a|odm_dlkm_b) ;; *) rm "$p"; continue;; esac
+          [[ $(stat -c %s "$p") -gt 4096 ]] || { rm "$p"; continue; }
+          mkdir "port/$name"
+          if [[ $(od -An -tx1 -j1024 -N4 "$p" | tr -d ' \n') == e2e1f5e0 ]]; then engine/prebuilts/erofs-utils/fsck.erofs --extract="port/$name" "$p"
+          elif [[ $(od -An -tx1 -j1080 -N2 "$p" | tr -d ' \n') == 53ef ]]; then debugfs -R "rdump / port/$name" "$p"
+          else echo "Unknown filesystem $name"; exit 1; fi
+          rm "$p"
+        done
+        export OUT="$out" BT="$bt" WORK="$work"
+        mkdir -p overlay/res/values overlay/res/xml
+        cat > overlay/res/values/display.xml <<'VALUES'
+        <resources>
+          <integer-array name="config_HysteresisBrightInputLux">
+            <item>0</item>
+            <item>8</item>
+            <item>15</item>
+            <item>30</item>
+            <item>50</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>300</item>
+            <item>500</item>
+            <item>700</item>
+            <item>1000</item>
+            <item>2000</item>
+            <item>3000</item>
+            <item>4000</item>
+          </integer-array>
+          <integer-array name="config_HysteresisBrightOutputLux">
+            <item>8</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>300</item>
+            <item>300</item>
+            <item>500</item>
+            <item>700</item>
+            <item>1000</item>
+            <item>2000</item>
+            <item>2000</item>
+            <item>2000</item>
+            <item>3000</item>
+            <item>4000</item>
+            <item>4000</item>
+          </integer-array>
+          <integer-array name="config_HysteresisDarkInputLux">
+            <item>0</item>
+            <item>8</item>
+            <item>15</item>
+            <item>30</item>
+            <item>50</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>300</item>
+            <item>500</item>
+            <item>700</item>
+            <item>1000</item>
+            <item>2000</item>
+            <item>3000</item>
+            <item>4000</item>
+          </integer-array>
+          <integer-array name="config_HysteresisDarkOutputLux">
+            <item>0</item>
+            <item>0</item>
+            <item>0</item>
+            <item>8</item>
+            <item>8</item>
+            <item>30</item>
+            <item>30</item>
+            <item>50</item>
+            <item>50</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>500</item>
+            <item>2000</item>
+            <item>3000</item>
+          </integer-array>
+          <integer-array name="config_autoBrightnessLcdBacklightValues">
+            <item>7</item>
+            <item>34</item>
+            <item>50</item>
+            <item>70</item>
+            <item>73</item>
+            <item>75</item>
+            <item>78</item>
+            <item>81</item>
+            <item>85</item>
+            <item>95</item>
+            <item>108</item>
+            <item>129</item>
+            <item>194</item>
+            <item>255</item>
+            <item>306</item>
+          </integer-array>
+          <integer-array name="config_autoBrightnessLevels">
+            <item>8</item>
+            <item>15</item>
+            <item>30</item>
+            <item>50</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>300</item>
+            <item>500</item>
+            <item>700</item>
+            <item>1000</item>
+            <item>2000</item>
+            <item>3000</item>
+            <item>4000</item>
+          </integer-array>
+          <integer name="config_autoBrightnessHbmAmbientLux">3000</integer>
+          <integer name="config_screenBrightnessDim">7</integer>
+          <integer name="config_screenBrightnessExtendedMaximum">306</integer>
+          <integer name="config_screenBrightnessSettingDefault">128</integer>
+          <integer name="config_screenBrightnessSettingMaximum">255</integer>
+          <integer name="config_screenBrightnessSettingMinimum">1</integer>
+        </resources>
+        VALUES
+        cat > overlay/res/xml/overlays.xml <<'MAP'
+        <overlay>
+          <item target="array/config_HysteresisBrightInputLux" value="@array/config_HysteresisBrightInputLux"/>
+          <item target="array/config_HysteresisBrightOutputLux" value="@array/config_HysteresisBrightOutputLux"/>
+          <item target="array/config_HysteresisDarkInputLux" value="@array/config_HysteresisDarkInputLux"/>
+          <item target="array/config_HysteresisDarkOutputLux" value="@array/config_HysteresisDarkOutputLux"/>
+          <item target="array/config_autoBrightnessLcdBacklightValues" value="@array/config_autoBrightnessLcdBacklightValues"/>
+          <item target="array/config_autoBrightnessLevels" value="@array/config_autoBrightnessLevels"/>
+          <item target="integer/config_autoBrightnessHbmAmbientLux" value="@integer/config_autoBrightnessHbmAmbientLux"/>
+          <item target="integer/config_screenBrightnessDim" value="@integer/config_screenBrightnessDim"/>
+          <item target="integer/config_screenBrightnessExtendedMaximum" value="@integer/config_screenBrightnessExtendedMaximum"/>
+          <item target="integer/config_screenBrightnessSettingDefault" value="@integer/config_screenBrightnessSettingDefault"/>
+          <item target="integer/config_screenBrightnessSettingMaximum" value="@integer/config_screenBrightnessSettingMaximum"/>
+          <item target="integer/config_screenBrightnessSettingMinimum" value="@integer/config_screenBrightnessSettingMinimum"/>
+        </overlay>
+        MAP
+        cat > overlay/AndroidManifest.xml <<'MANIFEST'
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.lunaos.m14.display.candidate"><uses-sdk android:minSdkVersion="35" android:targetSdkVersion="36"/><overlay android:targetPackage="android" android:resourcesMap="@xml/overlays" android:isStatic="false"/><application android:hasCode="false"/></manifest>
+        MANIFEST
+        cp -a overlay "$out/overlay-source"
+        python3 - <<'PY_AUDIT'
+        import os, pathlib, subprocess, json, re, zipfile, hashlib, xml.etree.ElementTree as ET
+        p=pathlib.Path('.'); out=pathlib.Path(os.environ['OUT']); bt=pathlib.Path(os.environ['BT']); port=p/'port'
+        def capture(args,dest):
+            with (out/dest).open('w') as f:
+                return subprocess.run([str(a) for a in args],stdout=f,stderr=subprocess.STDOUT).returncode
+        fw=list(port.rglob('framework-res.apk')); fw=[x for x in fw if x.parent.name=='framework']; assert len(fw)==1,fw
+        fw=fw[0]; aapt=bt/'aapt2'; dexdump=bt/'dexdump'
+        status={'rom_created':False,'flashable':False,'runtime_verified':False,'ssrm_modified':False,'kernel_modified':False,'ai_removed':False,'blur_default_modified':False,'overlay_installed':False,'overlay_runtime_verified':False}
+        status['framework_sha256']=hashlib.file_digest(fw.open('rb'),'sha256').hexdigest()
+        status['overlayable_dump_rc']=capture([aapt,'dump','overlayable',fw],'target-overlayable.txt')
+        # No policy bypass. A named overlayable group requires separate evidence; do not guess it.
+        status['resource_dump_rc']=capture([aapt,'dump','resources',fw],'target-resources.tmp')
+        rows=[]
+        for x in ET.parse('overlay/res/values/display.xml').getroot():
+            typ='array' if x.tag=='integer-array' else x.tag
+            rows.append((typ,x.attrib['name']))
+        resource_text=(out/'target-resources.tmp').read_text(errors='replace')
+        status['target_resources_found']=[f'{t}/{n}' for t,n in rows if re.search(r'\b'+re.escape(t+'/'+n)+r'\b',resource_text)]
+        (out/'target-resources.tmp').unlink()
+        status['target_resources_complete']=len(status['target_resources_found'])==len(rows) and status['resource_dump_rc']==0
+        # Copy configuration text only, not system APKs; preserve partition path for priority review.
+        configs=[]
+        for f in port.rglob('config.xml'):
+            if f.parent.name=='config' and f.parent.parent.name=='overlay':
+                dest=out/'overlay-configs'/f.relative_to(port); dest.parent.mkdir(parents=True,exist_ok=True); dest.write_bytes(f.read_bytes()); configs.append(str(f.relative_to(port)))
+        status['overlay_configs']=configs
+        # Collect relevant complete disassembled methods; no namespace inferred from a string alone.
+        keys=('accessibility_reduce_transparency','disable_window_blurs')
+        api=re.compile(r'Landroid/provider/Settings\$(?:Global|Secure|System);')
+        method_start=re.compile(r'^\s*#\d+\s+:\s+\(in L')
+        result=[]
+        for name in ('SystemUI.apk','SecSettings.apk','SettingsProvider.apk','services.jar','framework.jar'):
+            files=list(port.rglob(name)); files=[x for x in files if x.is_file()];
+            if len(files)!=1:
+                result.append({'file':name,'error':'missing or ambiguous','count':len(files)}); continue
+            f=files[0]; entry={'file':str(f.relative_to(port)),'methods':0,'calls':[],'dex_errors':[]}
+            target=out/(name+'.blur-methods.txt')
+            with zipfile.ZipFile(f) as zz,target.open('w') as dest:
+                for info in zz.infolist():
+                    if not re.fullmatch(r'classes\d*\.dex',info.filename): continue
+                    dex=p/'r16-scan.dex'; dex.write_bytes(zz.read(info)); err=p/'r16-dex.err'
+                    with err.open('w') as ef:
+                        proc=subprocess.Popen([str(dexdump),'-d',str(dex)],stdout=subprocess.PIPE,stderr=ef,text=True,errors='replace')
+                        def flush(lines):
+                            m=''.join(lines)
+                            hit=[k for k in keys if k in m]
+                            if not hit:return
+                            entry['methods']+=1
+                            dest.write('\n### '+info.filename+'\n'+m)
+                            ns=sorted(set(api.findall(m)))
+                            if ns: entry['calls'].append({'dex':info.filename,'keys':hit,'settings_class_mentions':ns,'note':'same method only; register/data flow review still required'})
+                        lines=[]
+                        for line in proc.stdout:
+                            if method_start.search(line): flush(lines);lines=[]
+                            lines.append(line)
+                        flush(lines); rc=proc.wait()
+                        if rc:entry['dex_errors'].append({'dex':info.filename,'rc':rc,'stderr':err.read_text()[-1000:]})
+                    dex.unlink(missing_ok=True);err.unlink(missing_ok=True)
+            result.append(entry)
+        status['blur_evidence']=result
+        # SSRM actual assembled floating feature: record key without changing it.
+        status['siop_keys']=[]
+        for f in port.rglob('floating_feature.xml'):
+            try:
+                tree=ET.parse(f)
+                for x in tree.iter():
+                    if x.tag.endswith('SYSTEM_CONFIG_SIOP_POLICY_FILENAME'):
+                        status['siop_keys'].append({'path':str(f.relative_to(port)),'value':x.text})
+            except ET.ParseError: pass
+        status['ssrm_decision']='No signed M14-compatible policy loader proven. No key spoof, APK resign or thermal change.'
+        (out/'R16-result.json').write_text(json.dumps(status,indent=2))
+        PY_AUDIT
+        fw=$(find port -type f -path '*/framework/framework-res.apk' -print)
+        test -n "$fw"
+        "$bt/aapt2" compile --dir overlay/res -o compiled.zip
+        "$bt/aapt2" link -o overlay-unsigned.apk --manifest overlay/AndroidManifest.xml -I "$fw" --min-sdk-version 35 --target-sdk-version 36 compiled.zip > "$out/overlay-link.log" 2>&1
+        # Temporary test signature only. Never publish the APK/key or change system packages.
+        keytool -genkeypair -keystore ephemeral.p12 -storetype PKCS12 -storepass r16-temporary-only -keypass r16-temporary-only -alias r16 -keyalg RSA -keysize 2048 -validity 2 -dname 'CN=LUNA R16 isolated test' > "$out/keytool.log" 2>&1
+        "$bt/zipalign" -f 4 overlay-unsigned.apk overlay-aligned.apk
+        "$bt/apksigner" sign --ks ephemeral.p12 --ks-pass pass:r16-temporary-only --key-pass pass:r16-temporary-only --out overlay-test.apk overlay-aligned.apk
+        "$bt/apksigner" verify --verbose --print-certs overlay-test.apk > "$out/overlay-test-signature.txt"
+        "$bt/aapt2" dump resources overlay-test.apk > "$out/overlay-resources.txt"
+        "$bt/aapt2" dump xmltree overlay-test.apk --file AndroidManifest.xml > "$out/overlay-manifest.txt"
+        # A matching host idmap2 is not guaranteed; never use ignore-overlayable or claim activation.
+        if command -v idmap2 >/dev/null 2>&1; then
+          if idmap2 create --target-apk-path "$fw" --overlay-apk-path overlay-test.apk --idmap-path "$work/overlay.idmap" --policy public --policy product > "$out/idmap.log" 2>&1; then
+            idmap2 dump --idmap-path "$work/overlay.idmap" > "$out/idmap-dump.txt" 2>&1 || true
+            echo 'HOST_IDMAP_CREATED: verify all 12 mappings and device policy; not runtime proof' > "$out/display-status.txt"
+          else echo 'HOST_IDMAP_REJECTED: do not integrate' > "$out/display-status.txt"; fi
+        else echo 'NO_HOST_IDMAP2: signed test build only; integration blocked' > "$out/display-status.txt"; fi
+        rm -f ephemeral.p12 overlay-unsigned.apk overlay-aligned.apk overlay-test.apk overlay.idmap
+        printf '%s\n' 'R16 completed: source candidate and logs only. No ROM, no device changes, no fix claimed.' > "$out/status.txt"
+      env:
+        RECORE_URL: ${{ inputs.recore_url }}
+    - name: Upload non-flashable report
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R16-DISPLAY-BLUR-NOT-FLASHABLE
+        path: r16-report/
+        if-no-files-found: error
+        retention-days: 7
