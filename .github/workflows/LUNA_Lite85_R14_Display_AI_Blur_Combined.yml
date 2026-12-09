@@ -1,0 +1,280 @@
+name: LUNA Lite 8.5 R14 - combined display and lite performance candidates
+'on':
+  workflow_dispatch:
+    inputs:
+      recore_url:
+        description: Original ReCoreUI M14 ZIP
+        required: true
+        type: string
+        default: https://huggingface.co/datasets/Abhinav2654/RecoreUI-Revamp/resolve/main/releases/m14x/ReCore-Revamp_8.5_SM-M146B_signed.zip
+permissions:
+  contents: read
+jobs:
+  display:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - name: Inspect original port once and prepare display and performance candidates
+      shell: bash
+      run: "set -euo pipefail\nout=\"$GITHUB_WORKSPACE/r14-report\"; mkdir -p \"$out\"\necho 'R14 combined display and performance\
+        \ source candidates only. NOT FLASHABLE. No ROM output.' > \"$out/README.txt\"\nwork=\"$RUNNER_TEMP/r14\"; mkdir -p\
+        \ \"$work\"; cd \"$work\"\nsdk=\"${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}\"; bt=\"$sdk/build-tools/36.0.0\"\
+        \nif [[ ! -x \"$bt/aapt2\" ]]; then \"$sdk/cmdline-tools/latest/bin/sdkmanager\" --sdk_root=\"$sdk\" --install 'build-tools;36.0.0';\
+        \ fi\nsudo apt-get update -qq; sudo apt-get install -y -qq e2fsprogs\nsudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL\n\
+        python3 -c 'import shutil; assert shutil.disk_usage(\".\").free >= 25*2**30, \"Need 25 GiB free\"'\ngit init engine\n\
+        git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git\ngit -C engine fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed\n\
+        git -C engine checkout --detach FETCH_HEAD\ntest \"$(git -C engine rev-parse HEAD)\" = 26f16143e83cd30a490ad06bd952d469327dabed\n\
+        chmod +x engine/prebuilts/android-tools/{lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs\ncat > reference.json\
+        \ <<'REF'\n{\n  \"arrays\": {\n    \"config_HysteresisBrightInputLux\": [\n      0,\n      8,\n      15,\n      30,\n\
+        \      50,\n      70,\n      100,\n      200,\n      300,\n      500,\n      700,\n      1000,\n      2000,\n    \
+        \  3000,\n      4000\n    ],\n    \"config_HysteresisBrightOutputLux\": [\n      8,\n      70,\n      100,\n     \
+        \ 200,\n      300,\n      300,\n      500,\n      700,\n      1000,\n      2000,\n      2000,\n      2000,\n     \
+        \ 3000,\n      4000,\n      4000\n    ],\n    \"config_HysteresisDarkInputLux\": [\n      0,\n      8,\n      15,\n\
+        \      30,\n      50,\n      70,\n      100,\n      200,\n      300,\n      500,\n      700,\n      1000,\n      2000,\n\
+        \      3000,\n      4000\n    ],\n    \"config_HysteresisDarkOutputLux\": [\n      0,\n      0,\n      0,\n      8,\n\
+        \      8,\n      30,\n      30,\n      50,\n      50,\n      70,\n      100,\n      200,\n      500,\n      2000,\n\
+        \      3000\n    ],\n    \"config_autoBrightnessLcdBacklightValues\": [\n      7,\n      34,\n      50,\n      70,\n\
+        \      73,\n      75,\n      78,\n      81,\n      85,\n      95,\n      108,\n      129,\n      194,\n      255,\n\
+        \      306\n    ],\n    \"config_autoBrightnessLevels\": [\n      8,\n      15,\n      30,\n      50,\n      70,\n\
+        \      100,\n      200,\n      300,\n      500,\n      700,\n      1000,\n      2000,\n      3000,\n      4000\n \
+        \   ]\n  },\n  \"integers\": {\n    \"config_autoBrightnessHbmAmbientLux\": 3000,\n    \"config_screenBrightnessDim\"\
+        : 7,\n    \"config_screenBrightnessExtendedMaximum\": 306,\n    \"config_screenBrightnessSettingDefault\": 128,\n\
+        \    \"config_screenBrightnessSettingMaximum\": 255,\n    \"config_screenBrightnessSettingMinimum\": 1\n  },\n  \"\
+        floating_features\": {\n    \"SEC_FLOATING_FEATURE_LCD_CONFIG_AOD_BRIGHTNESS_ANIMATION\": \"0\",\n    \"SEC_FLOATING_FEATURE_LCD_CONFIG_AOD_REFRESH_RATE\"\
+        : \"0\",\n    \"SEC_FLOATING_FEATURE_LCD_CONFIG_CONTROL_AUTO_BRIGHTNESS\": \"2\",\n    \"SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_DEFAULT_REFRESH_RATE\"\
+        : \"90\",\n    \"SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_SUPPORTED_REFRESH_RATE\": \"60,90\",\n    \"SEC_FLOATING_FEATURE_LCD_CONFIG_LOCAL_HBM\"\
+        : \"0\"\n  },\n  \"floats\": {\n    \"config_screenBrightnessDimFloat\": 0.027451,\n    \"config_screenBrightnessSettingDefaultFloat\"\
+        : 0.501961,\n    \"config_screenBrightnessSettingMaximumFloat\": 1.0,\n    \"config_screenBrightnessSettingMinimumFloat\"\
+        : 0.00392157\n  },\n  \"port_floating_sha256\": \"c1efb8b12b7b2e1c1a6e8b352d63b1dfd164a84c8890b243d5218b3118e9d3b7\"\
+        ,\n  \"port_framework_sha256\": \"affea16489dbc35afa47bfe817bb5c7379c4edffb8b5175cd19d2bb56bb0fa7b\",\n  \"stock_overlay_sha256\"\
+        : \"18d7dfb9ac55263a774557c33efd8f604898c4812cb246ae6f1beb8628758a5e\",\n  \"ssrm\": {\n    \"candidate_sha256\":\
+        \ \"3a693c68626f248b0e35b416bcbf129706c420bf91d3d01ce99ca7072d47e29a\",\n    \"static_gate\": true,\n    \"policy_gate\"\
+        : false,\n    \"action\": \"do not replace APK; policy gate failed\"\n  }\n}\nREF\ncat > audit.py <<'PY_AUDIT'\nimport\
+        \ sys,json,re,hashlib,subprocess,difflib,xml.etree.ElementTree as ET\nfrom pathlib import Path\n\ndef sha(p):\n  \
+        \  with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()\n\ndef parse_dump(text):\n    # AAPT2\
+        \ resource dump: accept only unambiguous default numeric values.\n    result={}\n    for block in re.split(r'(?m)^\\\
+        s*resource\\s+0x[0-9a-fA-F]+\\s+',text)[1:]:\n        header,_,body=block.partition('\\n')\n        m=re.search(r'(?:^|:)(array|integer|dimen)/(\\\
+        w+)',header)\n        if not m:continue\n        typ,name=m.groups(); vals=[]\n        if typ=='array':\n        \
+        \    for v in re.finditer(r'(?m)^\\s*\\(\\)\\s*\\(array\\)\\s+size=(\\d+)\\s*\\n\\s*\\[([^\\]]+)\\]',body):\n    \
+        \            try:\n                    parts=[int(x.strip(),0) for x in v[2].split(',') if x.strip()]\n          \
+        \          if len(parts)==int(v[1]):vals.append(parts)\n                except ValueError:pass\n        else:\n  \
+        \          for v in re.finditer(r'(?m)^\\s*\\(\\)\\s+(-?(?:\\d+(?:\\.\\d+)?|0x[0-9a-fA-F]+))\\s*$',body):\n      \
+        \          try:vals.append(int(v[1],0) if typ=='integer' else float(v[1]))\n                except ValueError:pass\n\
+        \        if len(vals)==1: result[name]=vals[0]\n    return result\n\ndef ff_candidate(raw, expected):\n    tree=ET.fromstring(raw);\
+        \ changed=[]; missing=[]; text=raw\n    for k,v in expected.items():\n        nodes=list(tree.iter(k)); pattern=r'(<'+re.escape(k)+r'>)([^<]*)(</'+re.escape(k)+r'>)'\n\
+        \        matches=list(re.finditer(pattern,text))\n        if len(nodes)!=1 or len(matches)!=1:\n            missing.append(k);continue\n\
+        \        old=matches[0][2]\n        if old.strip()!=v:\n            text=re.sub(pattern,lambda m:m[1]+v+m[3],text,count=1)\n\
+        \            changed.append({'key':k,'before':old,'after':v})\n    ET.fromstring(text)\n    return text,changed,missing\n\
+        \ndef run(root,out,aapt,ref):\n    out.mkdir(exist_ok=True,parents=True)\n    def dump(p,kind):\n        r=subprocess.run([aapt,'dump',kind,str(p)],text=True,capture_output=True)\n\
+        \        return r.returncode,r.stdout,r.stderr\n    def unique(name):\n        found=[p for p in root.rglob(name)\
+        \ if p.is_file() and not p.is_symlink()]\n        if len(found)!=1:raise RuntimeError(f'Expected unique {name}: {found}')\n\
+        \        return found[0]\n    fw=unique('framework-res.apk')\n    assert sha(fw)==ref['port_framework_sha256'],'Port\
+        \ framework differs from R12; stop rather than guessing'\n    ff_candidates=[p for p in root.rglob('floating_feature.xml')\
+        \ if p.is_file() and not p.is_symlink() and p.relative_to(root).parts[0] in ('system','system_a','system_b')]\n  \
+        \  assert len(ff_candidates)==1,ff_candidates\n    ff=ff_candidates[0]\n    assert sha(ff)==ref['port_floating_sha256'],'Port\
+        \ floating feature differs from R12'\n    raw=ff.read_text();candidate,changes,missing=ff_candidate(raw,ref['floating_features'])\n\
+        \    if changes and not missing:\n        (out/'R13-floating-feature-candidate.diff').write_text(''.join(difflib.unified_diff(raw.splitlines(True),candidate.splitlines(True),fromfile='a/'+str(ff.relative_to(root)),tofile='b/'+str(ff.relative_to(root)))))\n\
+        \    # Check actual compiled overlays, not source file names alone.\n    expected=ref['arrays']|ref['integers']|ref['floats'];\
+        \ overlays=[]; configs=[]\n    for p in sorted(root.rglob('*')):\n        if not p.is_file() or p.is_symlink():continue\n\
+        \        rel=str(p.relative_to(root)); lower=rel.lower()\n        if p.suffix=='.apk' and ('/overlay/' in lower or\
+        \ p==fw) and (p==fw or 'framework-res' in p.name.lower() or 'display' in p.name.lower()):\n            rc,txt,err=dump(p,'resources');\
+        \ idx=len(overlays); (out/f'overlay-{idx}-resources.txt').write_text(txt if rc==0 else err)\n            r=subprocess.run([aapt,'dump','xmltree','--file','AndroidManifest.xml',str(p)],text=True,capture_output=True)\n\
+        \            (out/f'overlay-{idx}-manifest.txt').write_text(r.stdout if r.returncode==0 else r.stderr)\n         \
+        \   parsed=parse_dump(txt) if rc==0 else {}; comparisons={}\n            for k,v in expected.items():\n          \
+        \      if k not in parsed:continue\n                actual=parsed[k]; same=abs(actual-v)<1e-6 if isinstance(v,float)\
+        \ and isinstance(actual,(int,float)) else actual==v\n                comparisons[k]={'actual':actual,'stock':v,'match':same}\n\
+        \            overlays.append({'path':rel,'sha256':sha(p),'resource_dump_rc':rc,'manifest_dump_rc':r.returncode,'comparisons':comparisons})\n\
+        \        elif ('/displayconfig/' in lower or re.search(r'(brightness|backlight|display.*config|panel.*config)',p.name,re.I))\
+        \ and p.suffix in ('.xml','.conf','.json','.rc'):\n            configs.append({'path':rel,'sha256':sha(p),'bytes':p.stat().st_size})\n\
+        \    # Resource XML is a source-only candidate, never an APK. Do not auto-replace overlay\n    # because overlay precedence,\
+        \ targetName, signatures and policy need checking.\n    xml=ET.Element('resources')\n    for k,values in ref['arrays'].items():\n\
+        \        el=ET.SubElement(xml,'integer-array',name=k)\n        for v in values:ET.SubElement(el,'item').text=str(v)\n\
+        \    for k,v in ref['integers'].items():ET.SubElement(xml,'integer',name=k).text=str(v)\n    ET.indent(xml); (out/'R13-stock-display-values.xml').write_text(ET.tostring(xml,encoding='unicode')+'\\\
+        n')\n    result={'rom_created':False,'flashable':False,'runtime_verified':False,'ssrm_fixed':False,'ssrm_R12':ref['ssrm'],'floating_feature':{'path':str(ff.relative_to(root)),'changes':changes,'missing_or_ambiguous':missing,'candidate_diff_written':bool(changes\
+        \ and not missing)},'overlay_inspection':overlays,'display_config_inventory':configs,'notes':['Numeric values are\
+        \ stock references, not evidence of runtime resource resolution. Qualifier/overlay priority and idmap must be verified\
+        \ on device.','RRO source candidate only, no APK replacement or signature changes.','No edits to extracted firmware;\
+        \ no changes to Bluetooth, NFC, kernel, thermal policy or charging.','No wake or outdoor-screen fix claimed; runtime\
+        \ logs required.']}\n    (out/'R13-result.json').write_text(json.dumps(result,indent=2));print(json.dumps({k:v for\
+        \ k,v in result.items() if k not in ('overlay_inspection','display_config_inventory')},indent=2))\n\ndef selftest():\n\
+        \    sample='    resource 0x7f010004 array/config_autoBrightnessLcdBacklightValues\\n      () (array) size=3\\n  \
+        \      [7, 34, 50]\\n    resource 0x7f040000 integer/config_autoBrightnessHbmAmbientLux\\n      () 3000\\n    resource\
+        \ 0x7f030002 dimen/config_screenBrightnessDimFloat\\n      () 0.027451\\n'\n    d=parse_dump(sample);assert d=={'config_autoBrightnessLcdBacklightValues':[7,34,50],'config_autoBrightnessHbmAmbientLux':3000,'config_screenBrightnessDimFloat':0.027451},d\n\
+        \    raw='<root><X>120</X><OTHER>KEEP</OTHER></root>'\n    t,c,m=ff_candidate(raw,{'X':'90'});assert t=='<root><X>90</X><OTHER>KEEP</OTHER></root>'\
+        \ and len(c)==1 and not m\n    assert ff_candidate(t,{'X':'90'})==(t,[],[])\n    assert ff_candidate(raw,{'Y':'90'})[2]==['Y']\n\
+        \    assert ff_candidate('<root><X>1</X><X>2</X></root>',{'X':'90'})[2]==['X']\n    assert parse_dump(sample.replace('size=3','size=4')).get('config_autoBrightnessLcdBacklightValues')\
+        \ is None\n    print('6 synthetic checks passed')\nif __name__=='__main__':\n    if sys.argv[1]=='--selftest':selftest()\n\
+        \    else:run(Path(sys.argv[1]),Path(sys.argv[2]),sys.argv[3],json.loads(Path(sys.argv[4]).read_text()))\nPY_AUDIT\n\
+        python3 audit.py --selftest\ncp reference.json audit.py \"$out/\"\ncat > r14.py <<'PY_R14'\nimport sys,json,re,zipfile,hashlib,subprocess,difflib\n\
+        from pathlib import Path\nAI='recore/twentysix/Add-twentysix-Features.sh'\nCOND='[[ \"${CODENAME:-}\" == \"m14x\"\
+        \ && \"${LUNA_LITE_PROFILE:-0}\" == \"1\" ]]'\n# Skip optional donor imports as a unit, not global library deletion.\
+        \ Base firmware may still include AI.\nGROUPS=[('# Now Brief','# Environment adaptive display'),('# Audio Eraser','#\
+        \ AI Core / Language Model'),('# AI Core / Language Model','# WiFi'),('# Sketchbook','# Enable AI support'),('# Enable\
+        \ AI support','# Wallpapers'),('# Photo Editor & Gallery','#Permissions'),('#Media Context','# Semantic Search Core'),('#\
+        \ Semantic Search Core','# Basic features')]\nWALL=['ADD_FROM_FW \"extra\" \"product\" \"priv-app/AICore\"','ADD_FROM_FW\
+        \ \"extra\" \"product\" \"priv-app/AiWallpaper\"']\nNAMES={'BardShell','SamsungSmartSuggestions','Moments','SamsungAiCore','OfflineLanguageModel_stub','AICore','AiWallpaper','SketchBook','PhotoEditor_AIFull','LiveEffectService','VideoScan','VisionModel-Stub','MediaSearch','SemanticSearchCore','SecSettingsIntelligence','BixbyInterpreter','VisualCloudCore','PhotoRemasterService','AREmojiEditor','AvatarEmojiSticker'}\n\
+        KEYS=['accessibility_reduce_transparency','disable_window_blurs']\n\ndef guard(text,start,end):\n    pat=r'(?ms)^'+re.escape(start)+r'[^\\\
+        n]*\\n(.*?)^'+re.escape(end)+r'[^\\n]*$'\n    ms=list(re.finditer(pat,text)); assert len(ms)==1,(start,end,len(ms))\n\
+        \    m=ms[0]; body=m[1]; assert body.strip(),start\n    # No cross-block changes, preserve original code when Lite\
+        \ profile disabled.\n    new='if ! '+COND+'; then\\n'+''.join('    '+line if line.strip() else line for line in body.splitlines(True))+'fi\\\
+        n\\n'\n    return text[:m.start(1)]+new+text[m.end(1):]\n\ndef patch(text):\n    for start,end in GROUPS: text=guard(text,start,end)\n\
+        \    for line in WALL:\n        pat=r'(?m)^'+re.escape(line)+r'[ \\t]*$'; ms=list(re.finditer(pat,text));assert len(ms)==1,line\n\
+        \        text=re.sub(pat,lambda m:'if ! '+COND+'; then\\n    '+m[0].strip()+'\\nfi',text,count=1)\n    return text\n\
+        \ndef test():\n    # Sections are ordered; some adjacent groups share markers.\n    fixture='\\n'.join(['# Now Brief','echo\
+        \ NOW','# Environment adaptive display','echo DISPLAY','# Audio Eraser','echo AUDIO','# AI Core / Language Model','echo\
+        \ CORE','# WiFi','echo WIFI','# Sketchbook','echo SKETCH','# Enable AI support','echo AI','# Wallpapers',*WALL,'echo\
+        \ SPRITE','# Photo Editor & Gallery','echo PHOTO','#Permissions','echo PERMS','#Media Context','echo MEDIA','# Semantic\
+        \ Search Core','echo SEARCH','# Basic features','echo BASIC'])+'\\n'\n    s=patch(fixture);subprocess.run(['bash','-n'],input=s,text=True,check=True)\n\
+        \    stub='ADD_FROM_FW(){ echo \"IMPORT:$*\"; }\\n'\n    def run(script,code,profile):\n        return subprocess.check_output(['bash','-c',f'CODENAME={code};\
+        \ LUNA_LITE_PROFILE={profile};\\n'+stub+script],text=True)\n    normal=run(fixture,'m14x',0); assert run(s,'m14x',0)==normal;assert\
+        \ run(s,'a14x',1)==normal\n    lite=run(s,'m14x',1); assert lite.splitlines()==['DISPLAY','WIFI','SPRITE','PERMS','BASIC'],lite\n\
+        \    try:patch(fixture.replace('# Now Brief','# Missing'))\n    except AssertionError:pass\n    else:raise AssertionError('Missing\
+        \ marker accepted')\n    print('5 synthetic AI checks passed')\n\ndef sha(p):\n    with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()\n\
+        \ndef main(root,engine,out,aapt):\n    original=(engine/AI).read_bytes(); blob=hashlib.sha1(b'blob '+str(len(original)).encode()+b'\\\
+        0'+original).hexdigest(); assert blob=='2513d0419e578e7eba6e7e657ec79567d71e1376',blob\n    source=original.decode();\
+        \ changed=patch(source); subprocess.run(['bash','-n'],input=changed,text=True,check=True)\n    diff=''.join(difflib.unified_diff(source.splitlines(True),changed.splitlines(True),'a/'+AI,'b/'+AI));\
+        \ p=out/'R14-optional-AI-imports.patch';p.write_text(diff)\n    subprocess.run(['git','-C',str(engine.resolve()),'apply','--check',str(p.resolve())],check=True)\n\
+        \    apps=[]; blur=[]; protected=[]; perf=[]; textconfigs=[]\n    for p in root.rglob('*'):\n        if not p.is_file()\
+        \ or p.is_symlink():continue\n        rel=str(p.relative_to(root)); low=rel.lower()\n        if p.suffix=='.apk' and\
+        \ (p.stem in NAMES or p.parent.name in NAMES or re.search(r'kernelsu|magisk|apatch|sukisu',low) or re.search(r'photoeditor_(lite|full)',low)):\n\
+        \            r=subprocess.run([aapt,'dump','badging',str(p)],capture_output=True,text=True)\n            m=re.search(r\"\
+        ^package: name='([^']+)'\",r.stdout,re.M)\n            manifest=subprocess.run([aapt,'dump','xmltree','--file','AndroidManifest.xml',str(p)],capture_output=True,text=True)\n\
+        \            pkg=m[1] if m else None\n            refs=[]\n            apps.append({'path':rel,'package':pkg,'bytes':p.stat().st_size,'sha256':sha(p),'badging_rc':r.returncode,'manifest_rc':manifest.returncode,'shared_uid_mentioned':'sharedUserId'\
+        \ in manifest.stdout,'privileged_path':'/priv-app/' in low,'action':'review only; do not delete automatically'})\n\
+        \        if p.name in ('SystemUI.apk','SecSettings.apk','Settings.apk','SettingsProvider.apk','services.jar','framework.jar'):\n\
+        \            try:\n                with zipfile.ZipFile(p) as z:\n                    hits={k:[] for k in KEYS}\n\
+        \                    for n in z.namelist():\n                        if re.fullmatch(r'classes\\d*\\.dex',n):\n  \
+        \                          data=z.read(n)\n                            for k in KEYS:\n                          \
+        \      if k.encode() in data:hits[k].append(n)\n                    blur.append({'path':rel,'sha256':sha(p),'dex_string_hits':hits,'note':'presence\
+        \ only, not proof of call or default'})\n            except zipfile.BadZipFile:blur.append({'path':rel,'error':'invalid\
+        \ ZIP'})\n        if p.name=='build.prop' or (p.suffix in ('.rc','.conf','.xml') and re.search(r'(lmkd|zram|powerhint|thermal|task_profiles|fstab|dexopt)',p.name,re.I)):\n\
+        \            perf.append({'path':rel,'sha256':sha(p),'bytes':p.stat().st_size})\n        if p.suffix=='.xml' and any(x\
+        \ in low for x in ('/etc/permissions/','/etc/sysconfig/','/etc/default-permissions/')):textconfigs.append(p)\n   \
+        \ for a in apps:\n        pkg=a['package'];refs=[]\n        if pkg:\n            for p in textconfigs:\n         \
+        \       if pkg in p.read_text(errors='replace'):refs.append(str(p.relative_to(root)))\n        a['xml_package_references']=refs\n\
+        \    samsung_hit=any(x.get('dex_string_hits',{}).get(KEYS[0]) for x in blur)\n    # A reversible, user-controlled\
+        \ candidate, NOT a ROM default or automatic host action.\n    if samsung_hit:\n        (out/'blur-postsetup-candidate.sh').write_text('''#!/bin/sh\\\
+        n# Run on a computer with authorized ADB, only after the future ROM boots.\\n# Read existing value; preserve it for\
+        \ rollback. No animation scale changes.\\nset -eu\\nadb shell settings get global accessibility_reduce_transparency\\\
+        nadb shell settings put global accessibility_reduce_transparency 1\\nadb shell settings get global accessibility_reduce_transparency\\\
+        n# To restore: settings put global accessibility_reduce_transparency OLD_VALUE\\n# If originally null: settings delete\
+        \ global accessibility_reduce_transparency\\n''')\n    result={'flashable':False,'rom_created':False,'source_patch_apply_check':True,'source_patch_only':True,'base_ai_removal_verified':False,'ai_apk_inventory':apps,'candidate_apk_bytes_not_confirmed_savings':sum(a['bytes']\
+        \ for a in apps if Path(a['path']).stem in NAMES),'blur_string_evidence':blur,'blur_postsetup_candidate':samsung_hit,'blur_default_implemented':False,'kernel_rootless_runtime_verified':False,'performance_inventory':perf,'notes':['AI\
+        \ imports are skipped only in future M14 Lite profile. Existing base AI APKs may remain; dependency and normal photo\
+        \ editor checks required before deletion.','PhotoEditor_Full removal and AI editor replacement are skipped together.\
+        \ Verify normal editor exists in actual future base.','No change to phone/WiFi/audio HAL/Bluetooth/NFC/charging/thermal\
+        \ or animation settings. Audio Eraser import group skipped; review library dependencies before integration.','No memory,\
+        \ CPU, GPU, kernel or SSRM changes. No device runtime claims.']}\n    (out/'R14-performance-result.json').write_text(json.dumps(result,indent=2));print('AI\
+        \ candidates',len(apps),'Samsung blur string found',samsung_hit)\n\nif __name__=='__main__':\n    if sys.argv[1]=='--selftest':test()\n\
+        \    else:main(Path(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4])\nPY_R14\npython3 r14.py --selftest\n\
+        cp r14.py \"$out/\"\ncat > \"$out/R2-rootless-reference.json\" <<'KERNEL_REF'\n{\n  \"module_count\": 297,\n  \"static_crc_match\"\
+        : 296,\n  \"incompatible_or_unverified\": 1,\n  \"runtime_abi_verified\": false,\n  \"notes\": \"CRC match alone does\
+        \ not establish KMI, module dependency availability, signature trust, CFI, DTB or boot compatibility. R1 artifact\
+        \ has no replacement .ko files.\",\n  \"unresolved_modules\": [\n    {\n      \"path\": \"vendor_ramdisk/1/lib/modules/dc_vibrator.ko\"\
+        ,\n      \"sha256\": \"e2559fc7cb8377bdb8bea4724b2db4a5d48178658474774936938108556aca11\",\n      \"vermagic\": \"\
+        5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64\",\n      \"signer\": \"\",\n      \"sig_key\"\
+        : \"\",\n      \"depends\": \"sec_vibrator\",\n      \"required_crc_count\": 19,\n      \"modprobe_rc\": 0,\n    \
+        \  \"modprobe_error\": \"\",\n      \"missing\": [],\n      \"crc_mismatch\": [\n        {\n          \"symbol\":\
+        \ \"sec_vibrator_unregister\",\n          \"stock\": \"0x5abf5a81\",\n          \"hunter\": \"0x5d5732d\"\n      \
+        \  },\n        {\n          \"symbol\": \"sec_vibrator_register\",\n          \"stock\": \"0xaa128960\",\n       \
+        \   \"hunter\": \"0xa2c9b8ac\"\n        }\n      ],\n      \"conflicting_exports\": [],\n      \"matching_export_providers\"\
+        : {\n        \"vmlinux\": 17\n      },\n      \"static_crc_match\": false\n    }\n  ],\n  \"vendor_boot_report\":\
+        \ {\n    \"header_version\": 4,\n    \"sha256\": \"af4821bccb312c0a7b2e628ddea807d2150e9dc5ee3de219a03c075b93ff12d2\"\
+        ,\n    \"fragments\": [\n      {\n        \"fragment\": 0,\n        \"files\": 2\n      },\n      {\n        \"fragment\"\
+        : 1,\n        \"error\": \"invalid literal for int() with base 16: b'\\\\x00\\\\x00\\\\x00\\\\x00\\\\x00\\\\x00\\\\\
+        x00\\\\x00'\"\n      }\n    ]\n  }\n}\nKERNEL_REF\ncat > \"$out/R12-policy-reference.json\" <<'SSRM_REF'\n{\n  \"\
+        siop_default\": {\n    \"expected_m14_sha256\": \"733933fb8dfaabdfaa1f4c6b29f00452cb8d743a0497b7413a97828c64a1f432\"\
+        ,\n    \"asset_present\": true,\n    \"m14_exact\": false,\n    \"decryptions\": {\n      \"siop_m14x_s5e8535\": {\n\
+        \        \"xml_valid\": false\n      },\n      \"siop_a16x_s5e8535\": {\n        \"xml_valid\": true,\n        \"\
+        sha256\": \"8e30ff47bec85ea6526b839df5057ee3ea0769a017ef9a9e3573dea16bf23503\",\n        \"same_as_m14\": false\n\
+        \      }\n    },\n    \"raw_m14_resources\": []\n  },\n  \"siop_model\": {\n    \"expected_m14_sha256\": \"597e550157644f0a15cef77419bed8506c5ca9471485e85e2538e493cdf72030\"\
+        ,\n    \"asset_present\": true,\n    \"m14_exact\": false,\n    \"decryptions\": {\n      \"siop_m14x_s5e8535\": {\n\
+        \        \"xml_valid\": false\n      },\n      \"siop_a16x_s5e8535\": {\n        \"xml_valid\": true,\n        \"\
+        sha256\": \"80f889fef34e1b268413c245d1c039ca035e0ecbda4170b8ea1d1ebe0f77ef7b\",\n        \"same_as_m14\": false\n\
+        \      }\n    },\n    \"raw_m14_resources\": []\n  },\n  \"ssrm_default\": {\n    \"expected_m14_sha256\": \"6784ecc18f0326c0599b9278fbd2865c56e3c4d58f2e6ca1f5250280ef78cb96\"\
+        ,\n    \"asset_present\": true,\n    \"m14_exact\": false,\n    \"decryptions\": {\n      \"siop_m14x_s5e8535\": {\n\
+        \        \"xml_valid\": false\n      },\n      \"siop_a16x_s5e8535\": {\n        \"xml_valid\": true,\n        \"\
+        sha256\": \"6784ecc18f0326c0599b9278fbd2865c56e3c4d58f2e6ca1f5250280ef78cb96\",\n        \"same_as_m14\": true\n \
+        \     }\n    },\n    \"raw_m14_resources\": []\n  }\n}\nSSRM_REF\ncat > \"$out/R5-display-overlay-gate.patch\" <<'R5_PATCH'\n\
+        --- a/recore/_device_patches/rro/rro.sh\n+++ b/recore/_device_patches/rro/rro.sh\n@@ -53,6 +53,10 @@\n \n if [[ \"\
+        $SOURCE_PRODUCT_NAME\" == \"$TARGET_PRODUCT_NAME\" ]]; then\n     LOG_INFO \"Nothing to do: $SOURCE_PRODUCT_NAME ==\
+        \ $TARGET_PRODUCT_NAME\"\n+    if [[ \"${CODENAME:-}\" == \"m14x\" && \"${LUNA_LITE_PROFILE:-0}\" == \"1\" ]]; then\n\
+        +        ERROR_EXIT \"M14 Lite: framework overlay adaptation not established\"\n+        return 1\n+    fi\n     unset\
+        \ SOURCE_PRODUCT_NAME TARGET_PRODUCT_NAME\n     return 0\n fi\n@@ -64,6 +68,10 @@\n \n [[ -d \"$OVERLAY_DIR\" ]] ||\
+        \ {\n     LOG_INFO \"No product overlay directory found\"\n+    if [[ \"${CODENAME:-}\" == \"m14x\" && \"${LUNA_LITE_PROFILE:-0}\"\
+        \ == \"1\" ]]; then\n+        ERROR_EXIT \"M14 Lite: framework overlay adaptation not established\"\n+        return\
+        \ 1\n+    fi\n     unset SOURCE_PRODUCT_NAME TARGET_PRODUCT_NAME PRODUCT_DIR OVERLAY_DIR\n     return 0\n }\n@@ -81,6\
+        \ +89,25 @@\n     fi\n done\n \n+# M14 Lite: do not infer that a donor overlay was adapted from a rename alone.\n\
+        +# Keep other devices and the normal ReCoreUI path unchanged.\n+if [[ \"${CODENAME:-}\" == \"m14x\" && \"${LUNA_LITE_PROFILE:-0}\"\
+        \ == \"1\" ]]; then\n+    TARGET_OVERLAY=\"$OBJECTIVE/overlay\"\n+    if [[ ! -s \"$TARGET_OVERLAY/values/arrays.xml\"\
+        \ || ! -s \"$TARGET_OVERLAY/values/integers.xml\" ]]; then\n+        ERROR_EXIT \"M14 Lite: objective brightness resources\
+        \ missing\"\n+        return 1\n+    fi\n+    _LUNA_FRAMEWORK_COUNT=0\n+    while IFS= read -r -d '' _LUNA_RRO; do\n\
+        +        _LUNA_FRAMEWORK_COUNT=$((_LUNA_FRAMEWORK_COUNT + 1))\n+    done < <(find \"$OVERLAY_DIR\" -maxdepth 1 -type\
+        \ f -name \"framework-res*${SOURCE_PRODUCT_NAME}*.apk\" -print0)\n+    if [[ \"$_LUNA_FRAMEWORK_COUNT\" != 1 ]]; then\n\
+        +        ERROR_EXIT \"M14 Lite: expected one framework overlay for $SOURCE_PRODUCT_NAME; found $_LUNA_FRAMEWORK_COUNT\"\
+        \n+        return 1\n+    fi\n+    unset _LUNA_FRAMEWORK_COUNT _LUNA_RRO\n+fi\n+\n while IFS= read -r -d '' FILE;\
+        \ do\n     NAME=\"$(basename \"$FILE\")\"\n     NEW_NAME=\"${NAME//$SOURCE_PRODUCT_NAME/$TARGET_PRODUCT_NAME}\"\n\
+        @@ -94,11 +121,19 @@\n     RELATIVE=\"${FILE#$WORKSPACE/}\"\n     DECOMPILE \"$RELATIVE\" || {\n         LOG_WARN\
+        \ \"Failed to decompile $NAME\"\n+        if [[ \"${CODENAME:-}\" == \"m14x\" && \"${LUNA_LITE_PROFILE:-0}\" == \"\
+        1\" ]] && [[ \"$NAME\" == framework-res* ]]; then\n+            ERROR_EXIT \"M14 Lite: Failed to decompile $NAME\"\
+        \n+            return 1\n+        fi\n         continue\n     }\n \n     [[ -d \"$OLD_WORK_DIR\" ]] || {\n       \
+        \  LOG_WARN \"Decompiled directory not found for $NAME\"\n+        if [[ \"${CODENAME:-}\" == \"m14x\" && \"${LUNA_LITE_PROFILE:-0}\"\
+        \ == \"1\" ]] && [[ \"$NAME\" == framework-res* ]]; then\n+            ERROR_EXIT \"M14 Lite: Decompiled directory\
+        \ not found for $NAME\"\n+            return 1\n+        fi\n         continue\n     }\n \n@@ -110,12 +145,20 @@\n\
+        \     [[ \"$FILE\" == \"$NEW_FILE\" ]] || rm -f \"$NEW_FILE\"\n     mv -f \"$FILE\" \"$NEW_FILE\" || {\n         LOG_WARN\
+        \ \"Failed to rename $NAME -> $NEW_NAME\"\n+        if [[ \"${CODENAME:-}\" == \"m14x\" && \"${LUNA_LITE_PROFILE:-0}\"\
+        \ == \"1\" ]] && [[ \"$NAME\" == framework-res* ]]; then\n+            ERROR_EXIT \"M14 Lite: Failed to rename $NAME\
+        \ -> $NEW_NAME\"\n+            return 1\n+        fi\n         rm -rf \"$OLD_WORK_DIR\"\n         continue\n     }\n\
+        \ \n     mv -f \"$OLD_WORK_DIR\" \"$NEW_WORK_DIR\" || {\n         LOG_WARN \"Failed to rename decompiled directory\
+        \ for $NEW_NAME\"\n+        if [[ \"${CODENAME:-}\" == \"m14x\" && \"${LUNA_LITE_PROFILE:-0}\" == \"1\" ]] && [[ \"\
+        $NAME\" == framework-res* ]]; then\n+            ERROR_EXIT \"M14 Lite: Failed to rename decompiled directory for\
+        \ $NEW_NAME\"\n+            return 1\n+        fi\n         continue\n     }\n \n@@ -125,6 +168,10 @@\n          \
+        \   rm -rf \"$NEW_WORK_DIR/res\"\n             cp -a \"$TARGET_OVERLAY\" \"$NEW_WORK_DIR/res\" || {\n            \
+        \     LOG_WARN \"Failed to apply framework-res overlay\"\n+                if [[ \"${CODENAME:-}\" == \"m14x\" &&\
+        \ \"${LUNA_LITE_PROFILE:-0}\" == \"1\" ]] && [[ \"$NAME\" == framework-res* ]]; then\n+                    ERROR_EXIT\
+        \ \"M14 Lite: Failed to apply framework-res overlay\"\n+                    return 1\n+                fi\n      \
+        \           continue\n             }\n         else\n@@ -147,6 +194,10 @@\n \n     BUILD \"${NEW_FILE#$WORKSPACE/}\"\
+        \ || {\n         LOG_WARN \"Failed to rebuild $NEW_NAME\"\n+        if [[ \"${CODENAME:-}\" == \"m14x\" && \"${LUNA_LITE_PROFILE:-0}\"\
+        \ == \"1\" ]] && [[ \"$NAME\" == framework-res* ]]; then\n+            ERROR_EXIT \"M14 Lite: Failed to rebuild $NEW_NAME\"\
+        \n+            return 1\n+        fi\n         continue\n     }\n \nR5_PATCH\ngit -C engine apply --check \"$out/R5-display-overlay-gate.patch\"\
+        \ncat > \"$out/ENGINE-LICENSE.txt\" <<'ENGINE_LICENSE'\nMIT License\n\nCopyright (c) 2026 Krrish Jaat\n\nPermission\
+        \ is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation\
+        \ files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\n\
+        to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons\
+        \ to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice\
+        \ and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE\
+        \ IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES\
+        \ OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT\
+        \ HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,\
+        \ ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\nENGINE_LICENSE\n\
+        [[ \"$RECORE_URL\" == https://* ]]\ncurl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --output\
+        \ original.zip \"$RECORE_URL\"\npython3 - <<'PY_EXTRACT'\nimport zipfile,shutil\nfrom pathlib import Path\nwith zipfile.ZipFile('original.zip')\
+        \ as z:\n    entries=[i for i in z.infolist() if Path(i.filename).name=='super.img' and not i.is_dir()]\n    assert\
+        \ len(entries)==1,'Expected unique super.img'\n    with z.open(entries[0]) as s,open('super.img','xb') as d:shutil.copyfileobj(s,d,8*1024**2)\n\
+        PY_EXTRACT\npython3 - \"$out\" <<'PY_BOOT'\nimport zipfile,hashlib,json,sys\nfrom pathlib import Path\nwith zipfile.ZipFile('original.zip')\
+        \ as z:\n    rows=[]\n    for i in z.infolist():\n        if Path(i.filename).name in ('boot.img','init_boot.img','vendor_boot.img','dtbo.img','vbmeta.img','vendor_kernel_boot.img')\
+        \ and not i.is_dir():\n            with z.open(i) as f: digest=hashlib.file_digest(f,'sha256').hexdigest()\n     \
+        \       rows.append({'path':i.filename,'size':i.file_size,'sha256':digest})\n    (Path(sys.argv[1])/'original-boot-chain.json').write_text(json.dumps({'entries':rows,'kernel_modified':False,'rootless_verified':False},indent=2))\n\
+        PY_BOOT\nrm original.zip\nif [[ $(od -An -tx1 -N4 super.img | tr -d ' \\n') == 3aff26ed ]]; then engine/prebuilts/android-tools/simg2img\
+        \ super.img super.raw; rm super.img; mv super.raw super.img; fi\nsha256sum super.img > \"$out/port-super-sha256.txt\"\
+        \nmkdir parts port\nengine/prebuilts/android-tools/lpunpack super.img parts; rm super.img\nfor p in parts/*.img; do\n\
+        \  name=$(basename \"$p\" .img)\n  case \"$name\" in system|system_a|system_b|product|product_a|product_b|system_ext|system_ext_a|system_ext_b|vendor|vendor_a|vendor_b|odm|odm_a|odm_b|vendor_dlkm|vendor_dlkm_a|vendor_dlkm_b|system_dlkm|system_dlkm_a|system_dlkm_b|odm_dlkm|odm_dlkm_a|odm_dlkm_b)\
+        \ ;; *) rm \"$p\"; continue;; esac\n  [[ $(stat -c %s \"$p\") -gt 4096 ]] || { rm \"$p\"; continue; }\n  mkdir \"\
+        port/$name\"\n  if [[ $(od -An -tx1 -j1024 -N4 \"$p\" | tr -d ' \\n') == e2e1f5e0 ]]; then engine/prebuilts/erofs-utils/fsck.erofs\
+        \ --extract=\"port/$name\" \"$p\"\n  elif [[ $(od -An -tx1 -j1080 -N2 \"$p\" | tr -d ' \\n') == 53ef ]]; then debugfs\
+        \ -R \"rdump / port/$name\" \"$p\"\n  else echo \"Unknown filesystem $name\"; exit 1; fi\n  rm \"$p\"\ndone\npython3\
+        \ audit.py port \"$out\" \"$bt/aapt2\" reference.json\npython3 r14.py port engine \"$out\" \"$bt/aapt2\"\nmkdir -p\
+        \ candidate/res/values compiled\ncp \"$out/R13-stock-display-values.xml\" candidate/res/values/display.xml\n\"$bt/aapt2\"\
+        \ compile --dir candidate/res -o compiled/\n# Compile-only check, no linking or signing of an APK.\ntest -n \"$(find\
+        \ compiled -name '*.flat' -print -quit)\"\necho 'R14 source candidates and display XML compilation completed; no APK,\
+        \ boot image or ROM generated; runtime unverified.' > \"$out/status.txt\"\n"
+      env:
+        RECORE_URL: ${{ inputs.recore_url }}
+    - name: Upload non-flashable report
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R14-COMBINED-CANDIDATES-NOT-FLASHABLE
+        path: r14-report/
+        if-no-files-found: error
+        retention-days: 7
