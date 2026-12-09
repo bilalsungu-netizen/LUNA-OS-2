@@ -1,0 +1,428 @@
+name: LUNA Lite 8.5 R3 - source patches only
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  source-patches:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - name: Prepare and validate source-only candidate
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/lite-r3-result"
+        mkdir -p "$out"
+        work="$RUNNER_TEMP/lite-r3"
+        mkdir -p "$work"
+        cat > "$out/decision.json" <<'DECISION'
+        {
+          "source_commit": "26f16143e83cd30a490ad06bd952d469327dabed",
+          "r2_report_sha256": "f83ce74033835db8484a9b17cbb1902a589361fae50e17eb404b75090cd94f1e",
+          "ssrm_fixed": false,
+          "display_fixed": false,
+          "bluetooth_fixed": false,
+          "nfc_fixed": false,
+          "rootless_verified": false,
+          "rom_built": false,
+          "flashable": false,
+          "stock_ssrm_sha256": "f964713577cfdea11788c886fb084ae0cac9b311709bf6af305cf6915be4bd80",
+          "donor_ssrm_sha256": "aef04fbb6364ebfcb66a67de9f52a93d7bb9d00f88c4884cd6486ed76b165254",
+          "note": "R3 only prepares a selective debloat source candidate and repairs ramdisk inspection; no hardware fix validated. Existing M14 display/SIOP values already present. Do not transplant signed APK or weaken thermal limits. AI removals require actual dependency and runtime tests; preopt strategy unresolved."
+        }
+        DECISION
+        cat > "$out/selective-debloat-candidate.patch" <<'PATCH'
+        --- a/recore/_nuke_bloat/Debloat.sh
+        +++ b/recore/_nuke_bloat/Debloat.sh
+        @@ -1,266 +1,9 @@
+        -# ==============================================================================
+        -#
+        -# MOD_NAME="Debloat useless apps"
+        -# MOD_AUTHOR="ShaDisNX255"
+        -# MOD_DESC="Debloats non needed apps and files from ROM."
+        -#
+        -# ==============================================================================
+        -
+        -
+        -# Nuke odex files
+        -find $WORKSPACE/system/system/ -type f \( -name "*.odex" -o -name "*.vdex" -o -name "*.art" -o -name "*.oat" \) -delete
+        -
+        -# Remove folders
+        -SILENT REMOVE "system" "hidden"
+        -SILENT REMOVE "system" "preload"
+        -
+        -declare -a BLOAT_TARGETS=()
+        -
+        -# TTS VOICE PACKS
+        -BLOAT_TARGETS+=(
+        -    "SamsungTTSVoice_de_DE_f00" "SamsungTTSVoice_en_GB_f00" "SamsungTTSVoice_en_US_l03"
+        -    "SamsungTTSVoice_es_ES_f00" "SamsungTTSVoice_es_MX_f00" "SamsungTTSVoice_es_US_f00"
+        -    "SamsungTTSVoice_es_US_l01" "SamsungTTSVoice_fr_FR_f00" "SamsungTTSVoice_hi_IN_f00"
+        -    "SamsungTTSVoice_it_IT_f00" "SamsungTTSVoice_pl_PL_f00" "SamsungTTSVoice_pt_BR_f00"
+        -    "SamsungTTSVoice_pt_BR_l01" "SamsungTTSVoice_ru_RU_f00" "SamsungTTSVoice_th_TH_f00"
+        -    "SamsungTTSVoice_vi_VN_f00" "SamsungTTSVoice_id_ID_f00" "SamsungTTSVoice_ar_AE_m00"
+        -)
+        -
+        -
+        -# KNOX APPS
+        -BLOAT_TARGETS+=(
+        -    "KnoxFrameBufferProvider"
+        -    "KnoxGuard"
+        -    "Rampart" # Auto Blocker
+        -)
+        -
+        -#  SYSTEM SERVICES & AGENTS
+        -if [[ "${DEVICE_DISPLAY_HFR_MODE:-1}" -eq 0 ]]; then
+        -    BLOAT_TARGETS+=(
+        -        "IntelligentDynamicFpsService"  # Adaptive refresh rate service
+        -    )
+        -fi
+        -
+        -BLOAT_TARGETS+=(
+        -    "MAPSAgent"
+        -    "AppUpdateCenter"
+        -    "BCService"
+        -    "UnifiedVVM"
+        -    "UnifiedTetheringProvision"
+        -    "UsByod"
+        -    "WebManual"
+        -    "DictDiotekForSec"
+        -    "MoccaMobile"
+        -    "Scone"
+        -    "Upday"
+        -    "VzCloud"
+        -    "OmcAgent5" # App Recommendations
+        -)
+        -
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.app.updatecenter.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.sec.bcservice.xml"
+        -
+        -# GAME HUB
+        -BLOAT_TARGETS+=("GameHome")
+        -
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.game.gamehome.xml"
+        -# Note: Signature permissions usually handled by PackageManager, but removing file works too
+        -SILENT REMOVE "system" "etc/permissions/signature-permissions-com.samsung.android.game.gamehome.xml"
+        -
+        -
+        -#  GOOGLE APPS & OVERLAYS
+        -BLOAT_TARGETS+=(
+        -    "BardShell"           # Gemini App
+        -    "Gmail2"
+        -    "AssistantShell"
+        -    "DuoStub"
+        -    "Maps"
+        -    "PlayAutoInstallConfig" # PAI
+        -    "YouTube"
+        -    "Messages"
+        -)
+        -
+        -SILENT REMOVE "product" "overlay/GmsConfigOverlaySearchSelector.apk"
+        -
+        -
+        -#  FACTORY & TEST TOOLS (HwModuleTest)
+        -BLOAT_TARGETS+=(
+        -    "Cameralyzer"
+        -    "FactoryAirCommandManager"
+        -    "FactoryCameraFB"
+        -    "HMT"
+        -    "WlanTest"
+        -    "FacAtFunction"
+        -    "FactoryTestProvider"
+        -    "AutomationTest_FB"
+        -    "DRParser"
+        -)
+        -
+        -SILENT REMOVE "system" "etc/default-permissions/default-permissions-com.sec.factory.cameralyzer.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.providers.factory.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.sec.facatfunction.xml"
+        -
+        -
+        -#  COVER SERVICES
+        -BLOAT_TARGETS+=(
+        -    "LedCoverService"
+        -)
+        -
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.sec.android.cover.ledcover.xml"
+        -
+        -
+        -#  ACCESSIBILITY (Live Transcribe, Voice Access)
+        -BLOAT_TARGETS+=(
+        -    "LiveTranscribe"
+        -    "VoiceAccess"
+        -)
+        -
+        -SILENT REMOVE "system" "etc/sysconfig/feature-a11y-preload.xml"
+        -SILENT REMOVE "system" "etc/sysconfig/feature-a11y-preload-voacc.xml"
+        -
+        -
+        -#  META
+        -BLOAT_TARGETS+=(
+        -    "FBAppManager_NS"
+        -    "FBInstaller_NS"
+        -    "FBServices"
+        -)
+        -
+        -SILENT REMOVE "system" "etc/default-permissions/default-permissions-meta.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-meta.xml"
+        -SILENT REMOVE "system" "etc/sysconfig/meta-hiddenapi-package-allowlist.xml"
+        -
+        -
+        -#  MICROSOFT
+        -BLOAT_TARGETS+=("OneDrive_Samsung_v3")
+        -
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.microsoft.skydrive.xml"
+        -
+        -
+        -#  SAMSUNG ANALYTICS & MY GALAXY
+        -BLOAT_TARGETS+=(
+        -    "MyGalaxyService"
+        -    "DsmsAPK"
+        -    "DeviceQualityAgent36"
+        -    "DiagMonAgent95"
+        -    "DiagMonAgent91"
+        -    "SOAgent76"
+        -)
+        -
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.mygalaxy.service.xml"
+        -SILENT REMOVE "system" "etc/sysconfig/preinstalled-packages-com.mygalaxy.service.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.dqagent.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.sec.android.diagmonagent.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.sec.android.soagent.xml"
+        -
+        -
+        -#  SAMSUNG AR EMOJI
+        -BLOAT_TARGETS+=(
+        -    "AREmojiEditor"
+        -    "AvatarEmojiSticker"
+        -)
+        -
+        -SILENT REMOVE "system" "etc/default-permissions/default-permissions-com.sec.android.mimage.avatarstickers.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.aremojieditor.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.sec.android.mimage.avatarstickers.xml"
+        -SILENT REMOVE "system" "etc/permissions/signature-permissions-com.sec.android.mimage.avatarstickers.xml"
+        -
+        -
+        -#  SAMSUNG APPS (Calendar, Clock, Free, Notes, Browser & Reminder)
+        -BLOAT_TARGETS+=(
+        -    "MinusOnePage"            # Samsung Free
+        -    "SmartReminder"
+        -    "OfflineLanguageModel_stub"
+        -    "SBrowser"
+        -)
+        -
+        -SILENT REMOVE "system" "etc/permissions/signature-permissions-com.samsung.android.offline.languagemodel.xml"
+        -SILENT REMOVE "system" "etc/default-permissions/default-permissions-com.samsung.android.messaging.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.messaging.xml"
+        -
+        -
+        -#  SAMSUNG PASS & AUTH
+        -BLOAT_TARGETS+=(
+        -    "SamsungPassAutofill_v1"
+        -    "AuthFramework"
+        -    "SamsungPass"
+        -)
+        -
+        -SILENT REMOVE "system" "etc/init/samsung_pass_authenticator_service.rc"
+        -SILENT REMOVE "system" "etc/permissions/authfw.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.authfw.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.samsungpass.xml"
+        -SILENT REMOVE "system" "etc/permissions/signature-permissions-com.samsung.android.samsungpass.xml"
+        -SILENT REMOVE "system" "etc/permissions/signature-permissions-com.samsung.android.samsungpassautofill.xml"
+        -SILENT REMOVE "system" "etc/sysconfig/samsungauthframework.xml"
+        -SILENT REMOVE "system" "etc/sysconfig/samsungpassapp.xml"
+        -
+        -
+        -#  SAMSUNG WALLET & DIGITAL KEY
+        -BLOAT_TARGETS+=(
+        -    "IpsGeofence" # Visit In
+        -    "DigitalKey"
+        -    "PaymentFramework"
+        -    "SamsungCarKeyFw"
+        -    "SamsungWallet"
+        -    "BlockchainBasicKit"
+        -)
+        -
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.ipsgeofence.xml"
+        -SILENT REMOVE "system" "etc/init/digitalkey_init_ble_tss2.rc"
+        -SILENT REMOVE "system" "etc/permissions/org.carconnectivity.android.digitalkey.rangingintent.xml"
+        -SILENT REMOVE "system" "etc/permissions/org.carconnectivity.android.digitalkey.secureelement.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.carkey.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.dkey.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.spayfw.xml"
+        -SILENT REMOVE "system" "etc/permissions/signature-permissions-com.samsung.android.spay.xml"
+        -SILENT REMOVE "system" "etc/permissions/signature-permissions-com.samsung.android.spayfw.xml"
+        -SILENT REMOVE "system" "etc/sysconfig/digitalkey.xml"
+        -SILENT REMOVE "system" "etc/sysconfig/preinstalled-packages-com.samsung.android.dkey.xml"
+        -SILENT REMOVE "system" "etc/sysconfig/preinstalled-packages-com.samsung.android.spayfw.xml"
+        -
+        -# System EXT jars
+        -SILENT REMOVE "system_ext" "framework/org.carconnectivity.android.digitalkey.rangingintent.jar"
+        -SILENT REMOVE "system_ext" "framework/org.carconnectivity.android.digitalkey.secureelement.jar"
+        -
+        -
+        -BLOAT_TARGETS+=(
+        -    "SearchSelector"
+        -    "SHClient"           # SettingsHelper
+        -    "SmartTouchCall"
+        -    "SmartTutor"
+        -    "FotaAgent"          # Software Update
+        -    "SVCAgent"
+        -    "SVoiceIME"
+        -    "wssyncmldm"
+        -)
+        -
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.settingshelper.xml"
+        -SILENT REMOVE "system" "etc/sysconfig/settingshelper.xml"
+        -SILENT REMOVE "system" "etc/default-permissions/default-permissions-com.samsung.android.visualars.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.visualars.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.wssyncmldm.xml"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.android.svcagent.xml"
+        -
+        -# SIM UNLOCK SERVICE
+        -BLOAT_TARGETS+=("SsuService")
+        -
+        -SILENT REMOVE "system" "bin/ssud"
+        -SILENT REMOVE "system" "etc/init/ssu.rc"
+        -SILENT REMOVE "system" "etc/permissions/privapp-permissions-com.samsung.ssu.xml"
+        -SILENT REMOVE "system" "etc/sysconfig/samsungsimunlock.xml"
+        -SILENT REMOVE "system" "lib64/android.security.securekeygeneration-ndk.so"
+        -SILENT REMOVE "system" "lib64/libssu_keystore2.so"
+        -
+        -
+        -NUKE_BLOAT "${BLOAT_TARGETS[@]}"
+        -
+        -# Remove stock recovery scripts
+        -    SILENT REMOVE \
+        -        "vendor" "recovery-from-boot.p" \
+        -        "vendor" "bin/install-recovery.sh" \
+        -        "vendor" "etc/init/vendor_flash_recovery.rc" \
+        -        "vendor" "etc/recovery-resource.dat"
+        -
+        -
+        -LOG_END "Debloated successfully"
+        +# M14 Lite R3: selective debloat candidate. NOT validated for ROM build.
+        +# Derived from ReCoreUI Debloat.sh; preserve original attribution.
+        +# MOD_NAME="Selective M14 Lite debloat"
+        +# MOD_AUTHOR="ShaDisNX255; M14 Lite adaptation"
+        +# MOD_DESC="Remove only the optional AI/AR packages already selected upstream."
+        +# All security, thermal, radio, payment, accessibility, and other services remain untouched.
+        +# Preopt removal/recompilation must be decided separately for actual framework patches.
+        +NUKE_BLOAT "BardShell" "AREmojiEditor" "AvatarEmojiSticker"
+        +LOG_END "Selective Lite debloat complete"
+        PATCH
+        cat > "$out/ramdisk_parser.py" <<'PY'
+        import pathlib, struct, gzip, subprocess, json, hashlib, re, sys, collections
+        P=pathlib.Path
+        out=P(sys.argv[1]); out.mkdir(exist_ok=True,parents=True)
+        def sha(b): return hashlib.sha256(b).hexdigest()
+        def newc(data):
+            # Handle concatenated archives and zero padding ONLY at record boundaries.
+            # Invalid headers/truncation are reported, never interpreted as success.
+            p=0; names=[]; archives=0; active=False
+            while p<len(data):
+                while p<len(data) and data[p]==0:p+=1
+                if p==len(data):break
+                if p+110>len(data) or data[p:p+6] not in (b'070701',b'070702'):
+                    raise ValueError('non-newc header at offset '+str(p))
+                start=p; fields=data[p+6:p+110]
+                if not re.fullmatch(b'[0-9a-fA-F]{104}',fields):raise ValueError('malformed newc header at '+str(p))
+                vals=[int(fields[i:i+8],16) for i in range(0,104,8)]
+                mode,sz,ns=vals[1],vals[6],vals[11]; p+=110
+                if ns<1 or p+ns>len(data) or data[p+ns-1]!=0:raise ValueError('bad name')
+                name=data[p:p+ns-1].decode('utf-8','replace')
+                p=start+((p+ns-start+3)&~3)
+                if p+sz>len(data):raise ValueError('truncated payload')
+                payload=data[p:p+sz];p=start+((p+sz-start+3)&~3)
+                if name=='TRAILER!!!':
+                    if sz:raise ValueError('invalid trailer')
+                    archives+=1;active=False;continue
+                active=True
+                q=P(name)
+                if q.is_absolute() or '..' in q.parts:raise ValueError('unsafe path')
+                if data[start:start+6]==b'070702' and sum(payload)&0xffffffff!=vals[12]:raise ValueError('CRC cpio checksum mismatch')
+                names.append({'path':name,'bytes':sz,'mode':oct(mode),'sha256':sha(payload) if mode&0o170000==0o100000 else None})
+            if active or not archives:raise ValueError('missing archive trailer')
+            return {'archives':archives,'entries':names}
+        def entry(name,payload):
+            name=name.encode()+b'\0'; fields=[1,0o100644,0,0,1,0,len(payload),0,0,0,0,len(name),0]
+            b=b'070701'+b''.join(('%08x'%v).encode() for v in fields)+name
+            b+=b'\0'*((-len(b))%4);b+=payload;b+=b'\0'*((-len(b))%4);return b
+        sample=entry('lib/modules/test.ko',b'abc')+entry('TRAILER!!!',b'')
+        assert newc(sample+b'\0'*512+sample+b'\0'*32)['archives']==2
+        try:newc(sample[:-20]);raise AssertionError('truncated archive accepted')
+        except ValueError:pass
+        if sys.argv[2]=='selftest':
+            print('newc parser tests passed');sys.exit(0)
+        img=P(sys.argv[2]); b=img.read_bytes(); assert b[:8]==b'VNDRBOOT'
+        v,page=struct.unpack_from('<II',b,8); rs=struct.unpack_from('<I',b,24)[0];hs,ds=struct.unpack_from('<II',b,2096)
+        assert v in (3,4) and page in (2048,4096,8192,16384) and 2112<=hs<=page
+        align=lambda n:(n+page-1)//page*page
+        start=align(hs); assert start+rs<=len(b);ram=b[start:start+rs]
+        frags=[]
+        if v==4:
+            ts,n,es=struct.unpack_from('<III',b,2112);tab=align(start+rs)+align(ds)
+            assert es>=108 and n*es<=ts and tab+ts<=len(b)
+            for i in range(n):
+                size,offset,typ=struct.unpack_from('<III',b,tab+i*es);assert offset+size<=len(ram)
+                frags.append((i,typ,ram[offset:offset+size]))
+        else:frags=[(0,0,ram)]
+        res={'sha256':sha(b),'version':v,'fragments':[],'flashable':False}
+        for i,typ,f in frags:
+            row={'fragment':i,'type':typ,'stored_bytes':len(f)}
+            try:
+                if f[:2]==b'\x1f\x8b':f=gzip.decompress(f)
+                elif f[:4] in (b'\x02\x21\x4c\x18',b'\x04\x22\x4d\x18'):f=subprocess.run(['lz4','-dc'],input=f,capture_output=True,check=True).stdout
+                row.update(newc(f))
+                row['modules']=[x['path'] for x in row['entries'] if re.search(r'\.ko(?:\.(?:xz|gz|zst))?$',x['path'])]
+            except Exception as e:row['error']=str(e)
+            res['fragments'].append(row)
+        res['all_parsed']=bool(frags) and all('error' not in r for r in res['fragments'])
+        (out/'ramdisk-r3.json').write_text(json.dumps(res,indent=2))
+        print('ramdisk parsed:',res['all_parsed'])
+        PY
+        cat > "$out/source_scan.py" <<'PY'
+        import pathlib, subprocess, json, re, sys
+        P=pathlib.Path; out=P(sys.argv[1]); root=P(sys.argv[2]);
+        terms={'ssrm':r'siop_model|siop_default|ssrm_default|DEVICE_SIOP_POLICY_FILENAME|SamsungDeviceHealthManagerService|ssrm\.jar', 'display':r'auto.?brightness|high.?brightness|backlight|DEVICE_DISPLAY_HFR_MODE|DEVICE_DISPLAY_REFRESH_RATE_VALUES_HZ|DEVICE_HAVE_AMOLED_DISPLAY|hbm', 'bluetooth':r'bluetooth|libbluetooth|a2dp', 'nfc':r'nfc|sn100|nxp', 'root':r'KernelSU|KSU_NEXT|Magisk|SUSFS|APatch', 'power':r'lowmemorykiller|lmkd|zram|power.?profile|charging|dvfs|thermal'}
+        files=subprocess.check_output(['git','-C',str(root),'ls-files','-z']).decode().split('\0'); result={k:[] for k in terms}
+        for f in files:
+            p=root/f
+            if not f or p.is_symlink() or not p.is_file() or p.suffix not in ('.sh','.py','.xml','.rc','.prop','.conf','.smali','.patch','.mk','.yml','.yaml','.json') or p.stat().st_size>2*1024*1024:continue
+            if not f.startswith(('recore/','platform/','objectives/','scripts/','tools/','build.sh','.github/')):continue
+            for i,line in enumerate(p.read_text(errors='replace').splitlines(),1):
+                for k,rx in terms.items():
+                    if len(result[k])<400 and re.search(rx,line,re.I): result[k].append({'path':f,'line':i,'text':line[:500]})
+        (out/'engine-patch-locations.json').write_text(json.dumps(result,indent=2))
+        print({k:len(v) for k,v in result.items()})
+        PY
+        python3 "$out/ramdisk_parser.py" "$out" selftest
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq lz4
+        git init "$work/engine"
+        git -C "$work/engine" remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+        git -C "$work/engine" fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+        git -C "$work/engine" checkout --detach FETCH_HEAD
+        test "$(git -C "$work/engine" rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+        cd "$work/engine"
+        cp LICENSE "$out/ENGINE-LICENSE.txt"
+        printf '%s\n' 'c3785f5c26cd770432726448ba340cacc5fd7249d08ff3b9fc14043b7b3b4c2a  recore/_nuke_bloat/Debloat.sh' '7b61072b90b59dec656742be3021a6ffc561d40b819d573729f12e710602f5cf  objectives/m14x/m14x.sh' 'af4821bccb312c0a7b2e628ddea807d2150e9dc5ee3de219a03c075b93ff12d2  platform/m14x/img/vendor_boot.img' | sha256sum -c -
+        python3 "$out/source_scan.py" "$out" "$work/engine"
+        python3 "$out/ramdisk_parser.py" "$out" platform/m14x/img/vendor_boot.img
+        git apply --check "$out/selective-debloat-candidate.patch"
+        git apply "$out/selective-debloat-candidate.patch"
+        bash -n recore/_nuke_bloat/Debloat.sh
+        git diff --check
+        git diff --stat > "$out/patch-stat.txt"
+        git diff > "$out/verified-source.diff"
+        test "$(git diff --name-only)" = recore/_nuke_bloat/Debloat.sh
+        printf '%s\n' 'SOURCE PATCH APPLIED IN TEMPORARY CHECKOUT. NOT FLASHABLE. No ROM build, firmware download or device modification. Hardware fixes pending.' > "$out/status.txt"
+    - name: Upload small patch and diagnostic report only
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R3-SOURCE-PATCHES-NOT-FLASHABLE
+        path: lite-r3-result/
+        retention-days: 3
+        if-no-files-found: warn
