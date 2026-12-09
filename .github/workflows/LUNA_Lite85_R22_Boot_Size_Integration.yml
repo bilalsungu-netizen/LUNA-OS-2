@@ -1,0 +1,1144 @@
+name: LUNA Lite 8.5 R22 - boot size repair and staged integration
+'on':
+  workflow_dispatch:
+    inputs:
+      recore_url:
+        description: Original ReCoreUI archive; exact super hash required
+        required: true
+        default: https://huggingface.co/datasets/Abhinav2654/RecoreUI-Revamp/resolve/main/releases/m14x/ReCore-Revamp_8.5_SM-M146B_signed.zip
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  consolidated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+    - name: Prepare exact original base once
+      id: base
+      shell: bash
+      env:
+        RECORE_URL: ${{ inputs.recore_url }}
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r22-report"; mkdir -p "$out"
+        echo 'R21 staged integration. NOT FLASHABLE. No ROM output.' > "$out/README.txt"
+        work="$RUNNER_TEMP/r22-work"; mkdir -p "$work"; cd "$work"
+        sudo apt-get update -qq; sudo apt-get install -y -qq e2fsprogs kmod lz4 zstd xz-utils acl
+        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        python3 -c 'import shutil; assert shutil.disk_usage(".").free >= 25*2**30, "Need 25 GiB free"'
+        git init engine
+        git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+        git -C engine fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+        git -C engine checkout --detach FETCH_HEAD
+        test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+        chmod +x engine/prebuilts/android-tools/{lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+        [[ "$RECORE_URL" == https://* ]]
+        curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --output original.zip "$RECORE_URL"
+        python3 - <<'PY_EXTRACT'
+        import zipfile,shutil
+        from pathlib import Path
+        with zipfile.ZipFile('original.zip') as z:
+            entries=[i for i in z.infolist() if Path(i.filename).name=='super.img' and not i.is_dir()]
+            assert len(entries)==1,'Expected unique super.img'
+            with z.open(entries[0]) as s,open('super.img','xb') as d:shutil.copyfileobj(s,d,8*1024**2)
+        PY_EXTRACT
+        python3 - "$out" <<'PY_BOOT'
+        import zipfile,hashlib,json,sys
+        from pathlib import Path
+        with zipfile.ZipFile('original.zip') as z:
+            rows=[]
+            for i in z.infolist():
+                if Path(i.filename).name in ('boot.img','init_boot.img','vendor_boot.img','dtbo.img','vbmeta.img','vendor_kernel_boot.img') and not i.is_dir():
+                    with z.open(i) as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+                    rows.append({'path':i.filename,'size':i.file_size,'sha256':digest})
+            (Path(sys.argv[1])/'original-boot-chain.json').write_text(json.dumps({'entries':rows,'kernel_modified':False,'rootless_verified':False},indent=2))
+        PY_BOOT
+        python3 - <<'PY_VENDOR'
+        import zipfile,hashlib,pathlib
+        with zipfile.ZipFile('original.zip') as z:
+            matches=[i for i in z.infolist() if pathlib.Path(i.filename).name=='vendor_boot.img' and not i.is_dir()]
+            assert len(matches)==1
+            b=z.read(matches[0]);assert hashlib.sha256(b).hexdigest()=='af4821bccb312c0a7b2e628ddea807d2150e9dc5ee3de219a03c075b93ff12d2'
+            pathlib.Path('vendor_boot.img').write_bytes(b)
+        PY_VENDOR
+        python3 - <<'PY_BOOT_KEEP'
+        import zipfile,hashlib,pathlib,json
+        expected={'boot.img': '3317ca251dbf36ced882b53bb2e948a638f1ab699e0d7a37889a55742fe3d9f5', 'dtbo.img': '5c4520d71173d823e645f0d5ec703f0f319df26b707c462306984eb2f0567232', 'vbmeta.img': '4a17b7e724817f61c18b53aaed8478aaa5267528f3b8cfaca2d11be32d647d6a', 'vendor_boot.img': 'af4821bccb312c0a7b2e628ddea807d2150e9dc5ee3de219a03c075b93ff12d2'}
+        with zipfile.ZipFile('original.zip') as z:
+         for path,sha in expected.items():
+          assert path in z.namelist()
+          if pathlib.Path(path).name in ('boot.img','vendor_boot.img','vbmeta.img','dtbo.img'):
+           b=z.read(path);assert hashlib.sha256(b).hexdigest()==sha;pathlib.Path(pathlib.Path(path).name).write_bytes(b)
+        PY_BOOT_KEEP
+        python3 - "$out" <<'PY_INSTALLER'
+        import zipfile,pathlib,sys,json,re,hashlib
+        out=pathlib.Path(sys.argv[1]);rows=[]
+        with zipfile.ZipFile('original.zip') as z:
+         for i in z.infolist():
+          if i.is_dir() or i.file_size>2*1024*1024 or not i.filename.startswith('META-INF/'):continue
+          if not any(s in pathlib.Path(i.filename).name for s in ('update','install','flash')):continue
+          b=z.read(i)
+          if b'\0' in b:continue
+          text=b.decode('utf-8','replace')
+          matches=[{'line':j+1,'text':s[:500]} for j,s in enumerate(text.splitlines()) if re.search(r'(?i)vbmeta|vendor_boot|boot\.img|dtbo|avb',s)]
+          if matches:rows.append({'path':i.filename,'sha256':hashlib.sha256(b).hexdigest(),'matches':matches[:80]})
+        (out/'original-installer-avb-review.json').write_text(json.dumps(rows,indent=2))
+        PY_INSTALLER
+        rm original.zip
+        if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then engine/prebuilts/android-tools/simg2img super.img super.raw; rm super.img; mv super.raw super.img; fi
+        sha256sum super.img > "$out/port-super-sha256.txt"
+        test "$(cut -d' ' -f1 "$out/port-super-sha256.txt")" = bb1969354189bc1e6a8dc39b82863208636a835120ed4835e2e8dec689f6632d
+        mkdir parts port
+        engine/prebuilts/android-tools/lpunpack super.img parts; rm super.img
+        printf '%s\n' 'partition,status' > "$out/partition-scan.csv"
+        for p in parts/*.img; do
+          name=$(basename "$p" .img)
+          if [[ $(stat -c %s "$p") -le 4096 ]]; then printf '%s,empty_or_small\n' "$name" >> "$out/partition-scan.csv"; rm "$p"; continue; fi
+          mkdir "port/$name"
+          if [[ $(od -An -tx1 -j1024 -N4 "$p" | tr -d ' \n') == e2e1f5e0 ]]; then
+            if ! engine/prebuilts/erofs-utils/fsck.erofs --extract="port/$name" "$p"; then printf '%s,extract_failed\n' "$name" >> "$out/partition-scan.csv"; rm -rf "port/$name"; rm "$p"; continue; fi
+          elif [[ $(od -An -tx1 -j1080 -N2 "$p" | tr -d ' \n') == 53ef ]]; then
+            if ! debugfs -R "rdump / port/$name" "$p"; then printf '%s,extract_failed\n' "$name" >> "$out/partition-scan.csv"; rm -rf "port/$name"; rm "$p"; continue; fi
+          else printf '%s,unknown_filesystem\n' "$name" >> "$out/partition-scan.csv"; rm -rf "port/$name"; rm "$p"; continue; fi
+          printf '%s,extracted\n' "$name" >> "$out/partition-scan.csv"
+          rm "$p"
+        done
+
+        echo BASE_READY > "$out/base-status.txt"
+        test "$(grep -c ,extracted "$out/partition-scan.csv")" -eq 6
+    - name: Reuse R19.1 kernel artifact (no compile)
+      id: kernel_input
+      if: ${{ steps.base.outcome == 'success' }}
+      continue-on-error: true
+      uses: actions/download-artifact@v4
+      with:
+        name: LUNA-LITE85-R19.1-KERNEL-PAIR-NOT-FLASHABLE
+        path: r19-kernel-input
+        run-id: '48375913613'
+        github-token: ${{ github.token }}
+        repository: ${{ github.repository }}
+    - name: Read original vbmeta and boot chain without modifying them
+      id: avb
+      if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r22-report"; work="$RUNNER_TEMP/r22-work"; cd "$work"
+        python3 - "$out" <<'PY_AVB'
+        import pathlib as P,struct as S,hashlib as H,json,sys
+        p=P.Path;out=p(sys.argv[1]);b=p('vbmeta.img').read_bytes();sha=H.sha256(b).hexdigest();assert sha=='4a17b7e724817f61c18b53aaed8478aaa5267528f3b8cfaca2d11be32d647d6a'
+        assert b[:4]==b'AVB0' and len(b)>=256
+        magic,major,minor,auth,aux,alg,*rest=S.unpack_from('>4sIIQQI11QII',b)
+        assert 256+auth+aux<=len(b); desc_off,desc_len,rollback,flags,loc=rest[-5:];assert desc_off+desc_len<=aux
+        pos=256+auth+desc_off;end=pos+desc_len;tags=[]
+        while pos<end:
+         assert pos+16<=end
+         tag,n=S.unpack_from('>QQ',b,pos);assert n%8==0 and pos+16+n<=end;tags.append({'tag':tag,'bytes':n});pos+=16+n
+        assert pos==end
+        r={'sha256':sha,'bytes':len(b),'flags':flags,'hashtree_disabled_in_original':bool(flags&1),'verification_disabled_in_original':bool(flags&2),'algorithm_type':alg,'rollback_index':rollback,'rollback_index_location':loc,'descriptors':tags,'vbmeta_changed':False,'dtbo_changed':False,'device_actual_vbmeta_verified':False,'boot_acceptance_proven':False}
+        for name in ('boot.img','vendor_boot.img'):
+         x=p(name).read_bytes();footer=x[-64:];r[name]={'bytes':len(x),'sha256':H.sha256(x).hexdigest(),'avb_footer_present':footer[:4]==b'AVBf'}
+         if footer[:4]==b'AVBf':
+          _,a,c,size,off,length=S.unpack_from('>4sIIQQQ',footer);assert size<=off and off+length<=len(x)-64;r[name].update({'avb_original_image_size':size,'avb_metadata_offset':off,'avb_metadata_size':length})
+        (out/'avb-read-only.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+        PY_AVB
+    - name: Repack actual boot candidates with locally verified smaller modules
+      id: boot
+      if: ${{ !cancelled() && steps.base.outcome == 'success' && steps.kernel_input.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r22-report"; work="$RUNNER_TEMP/r22-work"; cd "$work"
+        cand="$GITHUB_WORKSPACE/r19-kernel-input"
+        mkdir -p "$out/boot-review"
+        printf '%s  %s\n' 01ed96c97ab6103b2ede6ceaf3e98e0b9be305685ee64bf208e4dbf6d80ab5d1 "$cand/Module.symvers" | sha256sum -c
+        printf '%s  %s\n' 3f22a22142d1fac3f10b81993ffa64666c4053c00e0994668c44e69ae4172b3a "$cand/resolved-config.txt" | sha256sum -c
+        printf '%s  %s\n' 7474cb2fe944d12bc2cd48ffed1dd619ba3290e740ec19068dd7029a89b7965f "$cand/candidates/Hunter-M14-Image.NOT-FLASHABLE" | sha256sum -c
+        printf '%s  %s\n' bd6e8db10ab4e68509e1f7cf73a9acb98d60e2c5f4df1db31756314b74646f39 "$cand/candidates/dc_vibrator.ko" | sha256sum -c
+        printf '%s  %s\n' b013f4e56b12d7b6f3d2d18913e7d9b1b0fed7aa805f85724002807fbde35d1d "$cand/candidates/sec_vibrator.ko" | sha256sum -c
+        if curl --fail --location --proto '=https' --proto-redir '=https' --max-time 45 -sS 'https://raw.githubusercontent.com/devhunter1/android_kernel_samsung_s5e8535/906601a25962356b037817ed5deaa483b44b9233/kernel/module.c' -o hunter-module.c; then
+          grep -A 16 -B 3 'same_magic(' hunter-module.c > "$out/boot-review/vermagic-source.txt" || true
+        fi
+        cat > r22-elf-check.py <<'PY_ELF'
+        import struct as S, pathlib as P, hashlib as H, json,sys
+
+        def snapshot(b):
+         assert b[:6]==b'\x7fELF\x02\x01' and S.unpack_from('<HH',b,16)==(1,183)
+         assert not b.endswith(b'~Module signature appended~\n'),'signed module cannot be stripped without invalidating signature'
+         off=S.unpack_from('<Q',b,40)[0]; es,n,si=S.unpack_from('<HHH',b,58);assert es==64
+         sh=[S.unpack_from('<IIQQQQIIQQ',b,off+i*es) for i in range(n)]
+         def data(i):
+          s=sh[i];return b[s[4]:s[4]+s[5]] if s[1]!=8 else b''
+         def cstr(b,i):return b[i:b.index(b'\0',i)].decode()
+         names=[cstr(data(si),s[0]) for s in sh]
+         def sym(i,j):
+          sn,info,other,sec,value,size=S.unpack_from('<IBBHQQ',data(i),j*24)
+          return (cstr(data(sh[i][6]),sn),info,other,names[sec] if sec<len(names) else sec,value,size)
+         def rels(i):
+          s=sh[i];assert s[1]==4 and s[9]==24
+          return [(a,r&0xffffffff,sym(s[6],r>>32),v) for a,r,v in S.iter_unpack('<QQq',data(i))]
+         alloc={name:(s[1],s[2],s[5],s[8],H.sha256(data(i)).hexdigest()) for i,(name,s) in enumerate(zip(names,sh)) if s[2]&2}
+         reloc={names[i]:(names[s[7]],rels(i)) for i,s in enumerate(sh) if s[1]==4 and sh[s[7]][2]&2}
+         symidx=next(i for i,s in enumerate(sh) if s[1]==2)
+         syms=[sym(symidx,j) for j in range(sh[symidx][5]//24)]
+         # Ignore local symbols referring exclusively to discarded DWARF sections.
+         syms=[s for s in syms if s[1]&15!=4 and not (isinstance(s[3],str) and s[3].startswith(('.debug','.rela.debug','.zdebug','.rela.zdebug')))]
+         btf={name:H.sha256(data(i)).hexdigest() for i,name in enumerate(names) if name.startswith('.BTF')}
+         return dict(alloc=alloc,reloc=reloc,syms=sorted(syms,key=str),btf=btf)
+
+        def verify(a,b):
+         x,y=snapshot(a),snapshot(b)
+         for key in x:assert x[key]==y[key],f'changed {key}'
+         return {'original_bytes':len(a),'stripped_bytes':len(b),'original_sha256':H.sha256(a).hexdigest(),'stripped_sha256':H.sha256(b).hexdigest(),'allocated_sections':len(x['alloc']),'runtime_relocation_sections':len(x['reloc']),'retained_non_debug_symbols':len(x['syms']),'btf_sections':list(x['btf']),'module_signature_present_before':False,'runtime_verified':False}
+        if __name__=='__main__':
+         print(json.dumps(verify(P.Path(sys.argv[1]).read_bytes(),P.Path(sys.argv[2]).read_bytes()),indent=2))
+
+        PY_ELF
+        python3 - "$cand" "$out" <<'PY_STRIP'
+        import pathlib as P,base64,zlib,hashlib,json,subprocess,sys,importlib.util
+        p=P.Path;cand=p(sys.argv[1]);out=p(sys.argv[2]);spec=importlib.util.spec_from_file_location('elf','r22-elf-check.py');elf=importlib.util.module_from_spec(spec);spec.loader.exec_module(elf)
+        blobs={'dc_vibrator.ko': 'eNrtXHt0FFWav/0KTUA2gEBW0RQYxoCh6SSdFyvSgoAiJgyEh6NSVLqrH9Ld1XRXhyA+4gwzxtUdYXR3dWZ3jR7GJayzPg6OzgxKfIzDnh1nPZzg6q6eRcYZmdFzFiMqmRXZ79a9t+vW7aqQzJyzZ//IPSep7/7qd7/vu9+9des+KrlrxZqVbpcLseRCzyMzZ6bstaYcpr8ldAkaT39cyivpfCETr41G5K5kZ07Rtdx4UP6E5Gq6aeN1y26RSDwXS/Py5YjItfFsUpPVDM3KGpNqc2q8kMKRlzNKWkWuBlHFYsmkRJN5pTOlSmouJ82LMuVyNqd1qjRj4wSnQdJisVopmQdXsKJozbzo/HJbo2kNG9R3ZlWgS4VMVI0lMyrYHFl/Mp+5XJcKedX0DkyOXC0prupSTEmmikUAkKO6rSkcSEnLlJ8nUqR+xUCJZD2h5oyKZTQpqnYlI6qk51R1zvmqp2VsoufoZSw2QmwJJ6duL6h5Un2iDm7KqSjXWWrNpijRthKKqVFJ16S0mtZyOyUlldIi5Qj3PEe/+DYaT+NpPI2n8TSextN4Gk/j6f88Lb3Mc+zI5h8crXnhiaFrr311yH/rl0NVyP/RG27UcdIG7/Oijv29u4/2Vv9w6Mg9g0OJjccNPIzx7//tUf9NTw0lqgaHegf+28BfBj1+hPb4XWjvpQhd6JfuO9r7yOND/pdfGdr/9mcGZwDb2rvn6Mnf7B/y/+qdIf+GYQN/H5lla5D/X/0XHHmwaiL65FUX6jjucR84DL4jrJNyyjjZw8lLQdfdX53rwPwBj/wWrrOEpEFcf7ma6BjtFZfd8h105uyuQ/1nZFf/WQ/a+/kmd//pdk//aQ86MD2M9s5YGx4G7h4X/MB17xz4getDjRPQc3/zzauHm8rQweOe6Qdc3p517hfuXofvDfjQQcz/DHRg/nHPzAMnPFULfu2pOoDvV305YXvfNPSTI37UgXlnPGgB03vcjxqPeyoXYPl9KIOvmIN1YM4JzwxDRx/wHnOHh7FtonPpM31laPgVqvPxTuIrLofvb3WhkF09fBCHTe6eaW647nD1TPvszvCDh79a+swyD24XqNcn9xbrhdzoIG6HGYcuH8Zt0bMRDU/3o2F/7+XDhu/g7+n25f2fb1oG8by6/+yu1/Zv+a58hrUVoraJP2Dr3LlZPBYGP05RTPTzMOBfQJzEeyc8s4wYHXUqBzE5RMoeEO/je5jzKtw3+8JL/Z9OQsO4L0zvMOObeCk+jHzh4TBCB3H+00n4XtWCs7tesdTR1PNi/2dUz+l2d7/kRQcvXBMenuNGTYMeiOOpe9f9tdt/3353uLXXgxp7qX7Jj57Dsn9q+CdVZydsh5VsRw3qWYdt7Xej1mnQToMuoTy0LS4zEcoshTK/g2fK8NWDnsPlDkM5L5Tro+1M2mkZ+BcePrvr1ZI2EmNo+Aa6+T7J/EVnz5F42LbNdIP76f+cCxX5uO0hf8KGj+8NknYcUd/0L8418vp6PnfW9yOHfsHXaQ7EF1+fAC4eGyTo52Y7HjbGBT+0HcRuzzLjmXIdeNnTs87/YnzYcwHx4eyuly1xxLG29geiRzKeoXBr1VS0vR/GRLHcRLAxH56tv0So4opkomX1xEn3hV1Vbz0Kfp2g40e4b8EgP+bz+u3qKtqwK4McuHbvGaWgJ7TckvVk21NakVIjek7LJCN5FFXzkVwyqye1zJJoRGLboVI0l+xScyiVjKiZvLpk1do1CPJpJZ6MLGkM1DUG6uvqFiqZaE5LRusaFrZI629YK2VzqprO6lJai8qFTEpToliEcnlQn5cUJRdJNIUQ3vBbwu+9JjN4E2rJjeBNVs1E80vyKndXSSWV/BIttrhtQceC5XZ7t+dlLF+A8pE0dWRJvDXY1BSsU+obW5vqcXzKjL138mtNMlPopnHDuBfDHO4axXt9fF95PI2n//8p8t5cN77CIFVIqXJK2akV9DGUT6657b+Meaxc6MwrGTkBAyLoicSSciShRrbJeHdbVjq1nL3W92L3/RhfsylFj2m5tExGXRg7c2o8mdfV8wwfE59d8X18Nbf/s2Pyf2H+mA9f+eF21MYhZVZnVKN8JpuDMTw21vjvnPVxm9V/etAzyvLXvHN5ubU8OaAYrf0L77r0a9by5hnHaMrv/dGhvzLGe7UrLW9LG2cQY6n/ixdVPY2vxiGZrsn4ZTyW8o/2Hcqz8lGIXQ7e6/CCk6EXQ0eQc8qOkcvfsfr2T/BVixknT/i9HJUNZ2IpJZ4/r/1FZ7bcaY0fqBmD/3uU+nuo/WxOy6o5faecU5WonNehP8XPW/7mH8xdVYwfPVEaS/yefOFfHi/p/6Pu/Qi9fecj3zOef6P7bxvz+DP9wxVfkvFDHAFG5wSem1wIP7DeRqvaNqB9Jx9947Gm3p9V/Pbm5/593bK2pfr9FzFeBfz4KA/SgJeWM/ov8wcmN/Mwl05yEhSfIeB9Al+i+D6Bz/ABil8E+Y2c/68Jetjk6oigh+FvCvxKig8KfIa/K/D9FD8u8BnudZl+3sD5OZnD2/jxg8PDHD6bw5dyeDWHL+PwWg5fzuGbXab/1XB9mOZvFvCJbpLf6jLrxfOjAs74CYpfDNdrOLu7OXwNh98v2H2S5h8S9DN8H6fnOk7PQUHPe7QjHhL0MHyA07OS0/NLDr+ewwc5fDX/vAp2f876g2CX4Sc5Pas4PWc4nPs0B/ndVv0nqf8Vbqt+hle67fVLgp61NF8t4P9B8zWCfsavFXDGD7rt2/1mt327R0V/vCSfEu1S/HZOzwpOT5+g5w80DvsEPQzf7+DnQUFPPeW/IOhh+CEHPUcEPV+j/v/SIc5vCvoZf9Ahzm872P1A0P8k9fOkg92PBf2Mf8rB7hkHu2zAZ/rvoDyvx96u32PVz/iTPfZ2Kzz2diVB/7OsPzvYrRH0M36tg92Qg93NHL6ewxMc3sHPJ71Wf75LedcK+D9Su2u8Vn8Yf62AM36H197PrV77cSzhtR/Hujm8ncN7BD8voXZ3O/jfK/jJ+Pc7+P+Qg//7OPzrHP60YPc/6bh50MGfFwS7jH/IwZ8BB3+OOMTnTcHuzbS9BgX8Z9Tu24Jdxn9XwBn/Awd/TnP4Wv559Fnt+qh+r8/eH7/PapfxJ/vs/anw2ftTKehn485sB7uSoJ/xqx3s1jjYDfns+/mVPvt+vlXwZy6NY1Swy/BuTs86fp4p6Cn2E0FPcXzm9Gzi8KvJfqdU0xJqDdY1t9RKnUpejUpaRsqFGoPNLaHofCmSUjJxie41SnWhQDDQJNUkdD2bX7xoEd0yDcQ1LZ5S81ohF1EDES29SNe0VCShJDOLUqmu9EJYD90KqzkpFGkKNqixzmAkogSbQ2prfUOLEmvpDNUFmyINQSUaDYXqWmJN86F2F86aMbPSN2HipAvWdmzctPnGb1wsXVbta510yaWesgnlky+omDptOukX3Lz4Mn4+y+E38f2Fmy/z/NkczvMlZMbvag4/n11RfyWnZ4PN+gfvy251wGUHXOHnaxzeyeE1HI77xUza31s4nK/vWoHP9LL3AMZv4fj7OXwLP667TJxfN3R7TDw8inVll4972XMpxnBhE3sxxf0C/oWX4BUC/jLFKwW8j+KSgN/pJdH+e1s/Sz/GfMqFXTSVnLL4P7mEPxuq5Aa7QVpksttar6Dgz3ZDv7vYPszfuJvouZK994U4XCmEdAq1u1tYp7D47Bb4Bar/Gp+137C4Mby4P0bxhwT87wy97pI43OYh/NMC/hitL+uXe6ifPT6ixy/wswY+pUQ/GY8rSvfhfFj/tGL+YsS/T6aVPoeUz3hV9Pq6l+CL2bqb7ZN6ke3Jyw+9xP+ZQii+RXHWvix9w2ffD0nU7E92PDZxJrjHAZ/ogJc74JMd8CkOeIUDXhrnu4xHfUbJeLrLiMOMEv5myq8U+HNpe7G1N1vLb6Ptu1LQ82vajg/Q/FR29mnwZ5bY/SfKZ/tKLIK3G/22sshj870vvbx3ZrqX6uln7xO2fqX4S6w+9HqPh+BsP4jNAbZSnO0H/bnluXPqPzMc2mWmA17pgPtLsIfcOMpm/wnR6/MGbvafWnotcyPbXtIEcZjmLh0nH/MQXBz36h30nHLZ4wuQPb7SQU/EQc+9DrjLQf9VHnv8egd8Ao2DOG6/SeMgjs/zHfScdajXRw74Fgf8RYf6znao7zEH/hzQP9dtvi82U7zZQc9io/+Y4xh7b9znxs/slJJ50j8beEUJ3mfgZj8foCpfN/DS984ZROLMhlx2/6cU9wt4huIVAn4TxSsFPOAiOHuvM493U36NgKNARtPVQDxTCLBzCAqRU/9ATk0pAbU7qQd0tVun+WSmmIcJfFrNgGBg2RSj5LSooisB9gdB2TySZfY5BKXwBPrRRSCtRZOZmEYZ2ERANk8VqWur2jYszOsKzuMVgwxLAVAcR4Qf03NKRJXhdzqrpZIZlSrDdYTsNi0D6w49kczL5PCTC0FnIZmKLkxGUSCfyOs5XekEiV13po0rqRgfGC5vBIHkl3WsHPF4ynpyaTnHGc2hKrZEKxDAhFt1FEmpSqaQFVAa4Jya1rrUQCymdkYiDU31nQ3RYCzWGQkpDWp9S2djS3Nzc1NLs1AKn42Zf4s01tLkPHGspYw/bRt1IesBnKW7cR3O6ZiP9T5dTkbNHOmLTkfDIxxZ25+mjXDGJQuNWzxP4zu90xlh8ezZ0sT2TUcV3goVNTsOgPxzUKRYOxLg+Ksm8EK2hEsmf0Un68a5c+lBdsnRtKVXWP+Q0fYY2nI2bDlolvETK7eCZxvarvv6hhXyddfI5ldODcFWVN0daKW0FgvN+GCqIdiCqqOBljE+HH/kUzHGx2Fsz4Fd5Zpx9ZtxDY1fdU0WEv3SrCHYhGlNBqPRwiAfpTUEGzHBeot+FRdqCRnlQpab+PFqCIZwKeN2SLBb/N4u1NJgFG+wENhXdg3BBqzCoFgZ5Gu+UEs9vlVv/K6rx1wCGPk6nK8zRONXED36kTmTHvCRnwXm+qh821Q3+vn18/Ac2Ivfm394BqHUVDJBfAvwDMh47+FDkLMg9+D3OMXx+e6kNQTH7/RL11A+yPUU78FndxTH860OKuPlVZzxQS6AjO32gPwtWnYA5O9RHE9X9oGcw3yQnwVZx3yQf0FxPP94l+L48PsTxge57AZiC++VS1TG64pGKuM92eUgb4khFAZ5PchdmA+yQmUcu+1Uxh8J3k3lMMgPMz7ITzE+yK8x/gSE3rmB+BYG+cQNxLcekD+i8gDIE9uIjCc1c9tIHMIgh9qo/yCHQX4A6jpgLhncadpm8PuCKdw6EKcV5hLXrY3A41ae7u0j8I5xvDzPcznzCiPwfsHxdoxgt9pckrt3Am8DxMGL+y0AnSAzPR8eK0NVG8me2XbAsR7cb3dSzgBnbxfo2Q04rPW83e0IPQLyMJsaR6YatrGeyZuIH1jPn61G6AMX0fPjRWXojtlke+1xKNs9m6xX94PcYCzKoK+CfDtt65+CfCeWu93oFZBx2wyA/CsqHwG5bPNkw+fjIL9H/Uc73eiZaWT3RwK5uqfcwMMgn6ScrSAfWzuJ1BfkmQpp0z6Qv2K2QJ7dQvDjIPvbqf7b3OgiKksgP19Vju7CfQ/k7tcnolZcd5Avbyd6ena5LaeLdwB3Cj3jbgQOPCpevL/7zl+Y/Yr5htvriQTBcWy/Yv7jfLvZXqyNbp1atOXuAXl1O2l3PI+/hfpjnJsx//GeG5Wx/m+3m/qZnm+CngcBB3e9vdDuj4O8i9rBde/GzyPUUW+lz8/t1vrupvWdbuosv4JuYrO+y/oM+t0UQ8fT7cZXLZO/LfRxxls1lzwzL1HePcAbpPK//R6h9znZMtvCU748/h8CakwppOBagJVMXAQwI6alYDYD70CTI0BFViSl5VWBxmGYB+9KeCEmWalkTBMhY1afiZAcTDNyxiQQCfMzfLMAivNqFhRE1W6DkCmk5R1Kl0rqFsnCqiYZj8MM0qSUgAITjBdUkUlAUs8cnsNphUhCcFwvZGCWKe9I6glZV9NZA1S7YLEnR9JRohEmHDj+8Eo38jCnzcr55G3EHlOXpO7zeXw/ocBkIFJCs4E5drRA7Fm4VjC7I0UcKApdyZxeUFIyLFazGuhUSaioZnYX0y03jNaMJVNqVtETiEzfDBAVsrDIU+UsrEGxHQXWmsXlQ9ZY/wn/5IP9MxBLi3PdN5rrMorBdDeSUvJ5tG2HltuGsL50AZa1hgTmEFvexJhxUEqlXCGDW4xlI7Aqt29dsxPqybRqRAXukGZMK93wyKSUnTLUCCbjbKkC83HqAuhGJDKwhLLWglTdmLjKUQ1W3hlY9EBkjdZBiWSc9KTSvBozF18kEFSvHDVytksH4Qmy+c8obEn0p6f1LrJlI+58h4VzGnF/iKU6Wr5ewNl+ZNY3cvnFdA+wrHjCaD1Y/FgoL256tRXLC/uZM8z9xRGKG/veduU/cSgv5t9wKD80yvIP0285xTPAXhqOmknmvqGHi18l105YZ1Ao//QV5PoPDvbZ9TDWu+acZn0tQ1zpxvO88/jf6FD/0zOs+9r8962WfuJQ/25qv5vbNy23qf88B/s1M6375072JQf7p2qt++az6dmVaL/N4fnZPNO+v4v561z29lsWWu3MpnN40f5VDva3jtJ+q4P9tTb2K2zsP0DjL56oJaj9S1wj958uh/gnFpa2v8vG/nqH8scXmv2LlXfblMfz2Ak2/vfOspZ36j+/R/bxH5hl3TcXx1WWfuPgf0Wg1P+ZNv5vc4h/z8XW8zWn9sfnYXb1D0vW8zOn+rsc4peQrN+NONl/Ctn//V04YP++ErnzXcj2NJeVv5YePF6KyPcXYvxmuZDtqW9vMz3fOU//neNQ/rf0w5Lv+EYuf6PLvv6pq+h6o3zk8v8LWZ0aXA==', 'sec_vibrator.ko': 'eNrtfQ98VMW1/90/JJsQIECAAIEsEDRAgPzZ/IMAC0kgWIQYotJKu1l2N9mVZDfsbjAo1ljpa6i8vlCxRaU1WtomFF+xxTa0WqNSGyvvSRH7sLWvEWkblV8fYtSkYvObuXdmd+7JmfzB9r2+vu7nk+yd7z1z5syZM2dmzsy9e1fphrVGg0HhH4PyQyWain4674iidvZ/vjJX+Xv5HDb875Qr7a94383+BgYG7vqfqt9f+/5w+mn6H5b/v5vvaPXz15bjr23//9c+ZpDeGaMoC4a4f2iY+48Mc//FYe7fRNpnzBD3P2nQY/D+1mHu95I/yxD3u4e5/9Nh7h8Z5v595M84xP37h8lvNQ5930Luxw1xv3KY/EXD5G8eJn/9MPlbzEPnbzMPnf+VYco/Ocz9nw5z/+1h5HvZNEz+Ye5/NMz9xGHKnzvM/dxh7pcNc/9Tw9x/aszQ91OHuZ8+Zuj2XTtM/k3D5K8bJv9OkF+JSViofrvqHeGgr6bGE3TsaPA0eBwhb+A2pf62WnIVDgQ9iiHvlpvWr/m0Neyr8wQawhnWQHV1fASdH4pe3+J11od9LqvHX+Pzez5trQsQBtZgg5+Q5HBy6zLrtoZqqy9k3Xjjhg3RzD5/2OMP+cK7ls13Z1jnu+sI44YQEcJT7/D53Z5GoUhr2FNX7wk6ww1BD+E33x2vVPuqA4pWvoOz8nlCijvo2+kJhpbu9G0j9IHgUlegri7gXxryuBwcW+ISeBN2oQyrz91I+fJKszICtW5HoN7jd7gbwrsUtXqO8K56j+JqCAY9/rCDysXU5m+oc9zm3ElEEIsi1Qk7AkQiVS5BLcusa52+Wms4YK3xhK31oV3W9PmhBfGKZyfl66pzK/MbOCeHPxD2VftIiwU9Nb5Q2BPUl+HyelzbVVl0OvMSndcF3J5aqzvgCfmvDVv9Ho/bSiVSa+aqDRB906rFKzt9wXCDs9ah2oGqfk9IswyBoyrbMtUE0q9xu51h5+KV228LBLd7ggsWr6wNuLYr80OROtL6keJIDV1BjzPssQrNpKpXV4cGf6RuYol+t2B6qo0A0RXvrm1Bn9vBTEEzRaK7jKgmtXroSqt3Bmn+8OC2qg56SLfwu3aJYlBpdRZdLbSd3koGCQh61RANo7N+scdZF+lSi+OVSOfh3EXh1JYROlzkXoa13unaTkRWCTzBYCCYYS2v9ThDHqtqQ7r7zhqnz49bhryNQ7tC1aG8wQqj/SqIyRQ1x4gKNclYP+eUOo2TQh2kvwl3iTewVjf4XWFfwO+sJYqJqDbUUF8fCIYlnHhr69W9aFG8rqtWq9VMn+8mHXSbM0yMdJfi9lQ7G2rDmhGOptsJpsJ1S3xUfYA0J+h6OuOk/WywQ1AvdqnekJmC4N9VZgzW8WKdxe0LObfV6qxHVb1WUcxXEQqqtvJNN5dWODbfWF6+4ZOO8opN5Y7K0uvLrVo+fSUHGegya8h3uyd9/u0NC6g9hAMBa23AX7NE1wLugN8Tr2xau1ZvRUT1wcEjCW1EdRDBhhTR+oVxaHi7H9rEczTj1Eucntk4v3GBDmaWw27UEYPxqS5GuGQa0kZgodmjjSz6xqg6/AGtpwNHGiGlXY40REO4viGs8NuK3k9ydmwgZ2ogOiJjCTVQWsmIVsV6LVMrPMe6ePFivaXcvLpi4/qN6+YQ8YJ1xLRJqb4ASVA/2UC9OeavmQrEcVy41o9DkUmG3+evoR4t6KzzkPqGrA31RB2e+ME+3eOHZk7E9+xE3RHi28VxUqDcHgoHw4FtgUCt3mEJM4vIgMl6FLsFJlTLrF5fjVebS2jq8qlug4wH7uHsMBfa4S3z3cwdEgeJ9ApqFeTCGpmTLBs8FlOdRVt900adr2NtpRusBo9x1KOR/LQ2futtzl1Zy+g/MhqT6VJD3QqoKGrukfFam2EIw7fKfPBcb7CTHEZZWWpVNUYZon0qfDZD5ahrCNPJJ+Ok/qcSWUlPIi1nDTr9NR6dyn0rqGLpoLSCzSDpd0SBK3SdiLBqiFcw62dyCbbgqdZbJh0CokarazLGiXQLh9aJlY2bNpaSDpznHixqgIwPPr+DSbp4JSay6lVXRPWlUgcddIxVsP4k9hrRXPCxPtqlJH1HPxlaBm5C68qm1pUtWBdvXaILVfCI0Q1e/ai6lw7EqG9buWSJOoG0usPMwQ/RTQfbLZwdiYalOQpfyLGTzGLcDtW7heSajrRY/KBxf1BV1REGTIODgW2eQZ5It9pyBfwuT314FC4pW1c/nMY2yFWKcqnDBR/HPMRgb20IUYAI5EecHT78Sxwdn/o0qB3fH4LmKdquzjYjU0WRTwbw3PJq13lCIWeNx1rfUFdvDTtD2wd1DJ3F64oWV5uDR6BQTrakE2VoCmKjOp12qdogXmHYRTzpFvXxI53W6vs71DAbvpnYRNJlxKgaat1qK0f6kZ+wjled1lBR3LWbNpSQmWfxhk2bS4e4v6m8dCOaf3VxcenmzevXrN+wvvKTjjWbNm2udGzaOMx9MgsF/CtLN1aiQoj3pUJ8rI9uuPvH5y/2GRhQlGsda+hsLp10qwYXHcZ2+lwe68IF1/L7xMPgd4e4r/olRgTLw+lVKWCOQfT1gduIZ6er29pdNJeHzPd0IPXuxI2Hd2VYG/x0oBx0k4wxI5Hf5XUGI3Q6eejCbYQZhqQnXiIMcg2tz0HijPqzap7plfQPm8547+i43DX3Z5e7iv5wOVWxvJ1gViq79rec6fld22XLv7962XJjv4o/FqNU9iC4NV6pbGvec6Y57ZuXu75w9rL3pm4V74xTKtNX3HemufXbl7sGnrnc9rM3VNw5Vqm0KEqLxaDsT1csL1rGdd2XukJ55x6CVypKUpv7C2fStxy93Bb/08tliy5qZVOZEFyJVSrLzvzzmbJnf3i5p+C5y233aLiV4G0PfvWM5ZbvXvamnr3c3PlfKn53bLTslaQsyzNNZ8o+OHq558VfX/bOf1elaR1D8r788Jm2635yuW3u6cs9Sp+KPzImmncpyVuG6K6byNlz8vNnvLd2XO75rzOXvZVvqvgzJqTOcco7bxB8GpWD3ZsuXE8VriN5xinvFBuVynjhXgJGd6PyjsmgVHabjEeeJu2sCDSriDyrBwYqKd5pcvyS2oFVsZ51pGl0//j+7/2m+v/MPyl9H93xk/Z3xyr9H5mU/e+a1O3FFgP5I9/755A/8n3gZYNynOKvmybT+ypGaBdaDX15kP68aTLd7zhgJGV839g0qZuk3x1r7//ojmfbPvMlR5/Y/v/T5Vt+t7ci7nBNv8Xr7Vg4zn4i1RC/3WJoqvii0lRR9njzg1aft2OwvE+1v8fk7d1kbFfilOO0fFJeC5XfospiUmVZQ/4mG5R+Kk/4c4b9nI7f6zYl0focoHUwsTq4yN/rBDcqTZPovdQrqx5/lvhAeh1HaLzbjPsXkP5UtY3Wt6liLvm767Nj270blX5vhdLvu0krT5ND042R9UGuI1q2d65G10tkpmVUGZX+Z0nfNRNaKtceVY7UI+dNqQvf0PSuylIVo/S/QXwBybewymhXeRD6he8RHfduWtP+0R3P6fSMtWclaZd3BwamKQxX9WNomvRHghmYfihWNV7J9X6xpj/u93srGoxx98bPsvdfZ9D0XRVj79faO1WVrXWckht3fk8FpW83Kifi5tv74wCtqutxGs+nYwhNob3/TWUwTVMCK7cBv2/l92+w979gVI4nUf2+tbeC0hHD219ltNyryRZtX72NajhWj+44jXfSjUSfZuV4p+nLZ2j7dS9su6zazPdPXab20b3jw8uqjuLt/U3GVb9sMil5qkyfHlzviI5imdweOY2V0Vjq7P09ioRPjJIr2pdoW95vXavaRDqxy15iO21GQ2Eja+vVRtWmVR3eSfonxMIIVoNgtyDYJgQrRrA8BJuJYLwNSHuOuA2sBq0NLES/XRLdfSy+nx6ar+WGYe4Te25D7Fm9VzjEvflD3JslLxPSU39BfMpC7gMu/XlgGvWrA/cYfqH5VmP7R/co+/scpvb3bza3924a025ZXfCK5Z01/W33pPY1KcoT3GfQuUhSlfGduxXVN6rYGILdv0153GmMYqI/4bza73H0pRri3jaQuV/vplJSVkl7n6OY+K417dR3EXn2D+W/7jOaiO/WfKLljb0Ve0l/TzfYC9vGKDbLhb0VXyHpZoJ/kXx3Ge0nPmGwn7CMUSamGsZu7yK+KZ7M11IfmbBjLpkX7jU2VXz1WdP+e/+wtyL+0+0PHTSOvXe9oelEnEk5cd1E+4kjJsKzrLmi2zTlSI+hNUh1O4/0rTl3Wh6i5VP+lFeXWeP1ukkbVyyfjnsoboG93UJ4vLlIae+ZrJyg9DF07Dcohb8lcjgMygk+BvH6/JD01ZHwsZiIjESuN4lMVDYul+HOOFWui1qfP2B/dOFZbKwX25K22+Qq5R2DAW+3ptimSfGsj8K2qCLjqpOMiVodUoeda/RuMrTT8qvGKsctf9xboY7ZXm9BT7xi4zpQfSQph/ZToqv+A6ZR9FUj88OewWOHri8O05fp2DJUfjo2vSDpk3Rck96bL793tX05Og9IXdi7aXU71D/WbnbS/98b0Po/Nq/qZvYB891A1xSkb9GypyiWe2n7PT1eOfG0USl8eo3SF/GxC+z9YeJju7c8pLabteNbarvZy55T20259Uqk3Sgv2nakTNt5Mq/BylV5ztd4Vl2+X+VZ9esOjWf9b1We9s++P3qes/6yPNuuIf5gjLLjXsEvmljf4WMbnae9p/aT5yT95Mft/awt+hxG4h9NpN+Y28U+e4a1A9V/MmkHi4n4P0XJFcs5RWjyLqxeYDtrX0DnC3FsrkDnr6tMyg51bjrWfsJqaH5wzLX2E7QOb5imLLxA5pO/N01dyHU0jbTlD6VtOU1tS+LPdrwf+/CMqK6mLuweRlcPmLS5zlTSru/HKsenxPblP/29vB1dZL7dNlu5IfWRSTt85Bpvm6mgbaYs7CTlkXU8Wt41RBdkPmej5VF+lBflSXlRnlPn2PspP8o3yjNJ5Un9Em371FilkOsE45G0l/NIOiLKRW3GjfjP8+QepUsyk/lcrL2QzPdsYvvxcnmZtHxqr7b40dlrq0XeBjQeQnlPIXxfIX7Wcn7PpAUn905qNlrGkjF6ew+zYzB/Xkgmakm4DFOADEkLW4exA1r3MoPedmnd6foqh/zR9GRS98lMVss/2/stRm1NKs4Xree/cqbzsW+pbdIUfklrE0JrtbynaxOqE2yc691UQvpaMZmLrCH9j/bPn0r651OEThvHqK+sInN5S3NN/3ukLyYZ7P3EgT9B+/j7N68e0XqM+mGxb71rMiykfYvKT/sWlb2ZzGt+QOYz6vyf1IHMsSYN54vouug5Mj+hayLY/+8yKsF7jOpcQs13cob9xNyJzQ/y/HtitHkGve802r+sCOsmWl6qWdnRLPFxok5/ohtjouO/laytnOTvXZPxyOfItxansvc3k+skp7A2J+M5veb9gP719H/9TNydTRXeW5+83BZ++XJz8oXL6bvLHor/6K6XLR+te9liiB9rtMbNpDEIun42qGtqak9sDbrbfl+iIG+ccB0jXMvqROZDX8bGWXUubTKyubSp/aPnlP3985T+PscYYgsxpO6x7XFkDkzmUi0L1Hlwat9NpM4DE5QTZN133En+eqg+yPcvyd/5HKoHi1r3d00mzX5Je3/f2PTlIiLbK9uU/R9MsJ+g8z86FrzK7KOTzMno91l1nqzpkfTrigGjZXvP95pnpF+rnLCQeW06GTPSYxXbCws3tb9eTMuaeqTrsv3EKtLXXjSuPkHp3lxkaH97nmYL6aSsZtJP068deu5J9dbN/Cgv/+Po+z6i70Frhyk0zjn5SP88GvdYR/S7lvTbUtImxdoawmSMrCG6iG8YIOOp5Xoyv4rV+w27ITrPMQr9Zw27P0Dm27PUOKq9/wM61k639/cR39Nkb9H66zPHNd93+gzpp8lHrEsvq77vvKrPaUecMcR/mVb90m7oy3tD6KeysmgedV0hGWOmXc/HGI2uk/rYycQGhvEFlF8yGWcLiK/KT7Wf+A8jFrubtjBCS8aDczGEdiZZO7ExoYeNCV0mbEyYtnAB0dMAGb/LPhqo7GHj95tXBiTjd3JknFDrQMsmerJeGUDr8CviR0bDZyhdUNucw8aVLjYnjyN2QOffzcwe5pD5ELeRNaTsubHF9LGWlnkCXsTiKnOIjuYKeB5be8nm1p1knDUw3zeX+b4pxA/kkus2OieNs/efpTFX671qfZseeFQbC555Vh0LWs+9d5mPAzQmq45nxKfRPYUX3txbUWZoqnihvS3YSurojVd2+Yif//j+Tj5nHTDx+AHx7cTu35uskD5p0vm6N2OV/hupr4tVTojz2HGkzLuFNJVN9YECZqZxBWM0LfMNb8ba+1XfYNF8w3uTqW+gcYXVzCdE4wrnJw/2rXazNgeh/M/Hau3Jy+kh6dT7DTuMZJ2vttEYez+Ztw07D3ud5Gtlc47OPw3YehGbpPMptS6ftd/3b0JcVqwn9fnPC/f62TW07ac+ru1N/Ift/c3b3ri/U9ub/g/b+5u3vSl/p7a3+H+37b1/s7Gd2h61CXWdR+yih9heHrW9yUqhaHsJwPaILpKg3X1lNHYXq9kdtbn3b16D2t3rqt0Zj3Cb6xX2j3kZ1B4i5RCb+L3Q1ucn2wvhfHZKFmk/aVxqSiTGyObIhTQOYRVsUV3TSuypt2/A9i6R56eD7Oppdf3aTWxlDil7mzG6dvWS67jfafuQcxStvhafr+O8ybLwL7Xu/OiOZ/5H/FCDxB6aEHt4xEz3dTT/Q33RSHyQup+NnifQfIR6VkA5VtF+a3pHnBBLo7josx4l9yl9M7Gfh43Kjipj84PnhvENUzbY+6lfUP3A56/OD8QO4QeuZgyhOjWwfkzrRfXUS2SkfZrKy9uCtqe63pysxUwiewJknU7rE7fX3u9TlONJc+z9YUO0DdVzHWObvjwPxKapv50tje1F/Tutv+H8ngpa/7YRxkNVnZG24vG3QXFAYEdzDMOPZ/p2fbK9z6HFl7g/3PvG3goL0Vcc6Yerxig7vjNGqYwjWJJ6XsR45H1T6pH3yN80Q9y9ye+Y9tNYWY/RXthsVmxt5w37Uz9a9U46seffPjrhHXrOq8o45V5TsaPjGVNTBY+HPfGs9V7TPY4Oem8Q/hyO07Rp3Wr1Hsd7YppO0Hu/jFH2/9ZoefvFDwfo4/xJVD4aZ+H+tc9BY08ndbbE9/kGnuPxpzHEngz7rwRi2v9UE0vyWEjeOKKT+EG21Uts6wNq//ek9k0WbOvp4tQOvvf0aI7yC82naXEHGv+zGpXKQXGZObTNkois15Hy1pNyy0j569qvBNYSmUu19nsuGpt5lOiyd4LS79izcsfbSKyZlvU2PXeXoEx0KMoO2naWxz83w2eMu9dyp3HyItLPbn3WtN+RqOx4+rlZHQMD5gVvkb6d/pGyoN00u2+RQSncPp7KNO2Iwayt+afRsZ/8XSF6/YC09xPkj+aj+VvHKcd7SF+le7D0/ASxj4UPzIt7KD1H2Z9D+udy0s9oH0yfp+xvu2d2Hx076VkL4vtPdJuSI2WQNpxoH6sc76P7m6n2gtR/VnY8QuxZTS+1F/QYFNuMBOKviF5pvtcFvfaZZhw5MPXhGXRMoPfFe3TP/LfjlR1tVwYqe0xTF+5VlMQjt3oLFsTF32s1pP7y4TTTKw9/Y8I7jyaR+RrRbbpJOUFjJyr+8IR3eiZruJfgZwU8neHt93ymL92gnAj3D+S2mT7Tdxc9y7PAfmJB/4DNsth+ooeMiwtN9hNvf6OlYvuKI8Gjz326Y/2dcTM3GBLGvnUtobtz0UNHiR4XfXTXyws+8ty3wDB27EJD/Ng3F9lPxBnixr71bfOCH/ByiZxVE7RyqQ5ov6f6o+Wre2mk/EOxZH4ypunEwybL24veHahsJ1g6kadLUXLfJW1zreC/6P5AOpHxPCnLoVi2P0bss+daeq7MuP2IEYtZaeNyD+FD9xmSJOMulSOV2NFGcp+WSenjkP2cbxBdaGfjUhdSm6Cy/onY0sIx9hPt5N4qg7LjzdiHZziIH3oxRj0D2pK79V8qksn3dPL3PrPHJENc/P3PPhFMJn6s0KSN0aX/Yl9QYrKr8UEa8zrP9ueobNRffGqzpifqN94yaf6qifirssnafqTy54HKYpJ/M7E7msdCdGi50zTTcmfuQ3Fq3Nxzn4W0j9lgGktt+oLJtLBXUWw9izTZvbstMy3jXpjhViyfKCG2U/qQfUG3abpOlt/I5lIT7P3v/3lgGvVR2FxKIfOm1eTvc8JcqpnOpX6/t4LOoVRfSfw3P8tK2u3IX3U+9ZyiG5PpHAHOpSo/xlwqPIq5NZ1LaXNrYV79nDLkXKrTMPR6bgEZt2kcdxvxR1THzbcu6Dg/xPrr14PXX0OOud0xZG4cq6211sRG27SMXFP/PZWMtS/E2E/Q8fgTZDymY/EHbBzmY3AXHYNjhDGY9JcBOgbH/HXH4C42Bn9A+tQAG4MnsTH449ja/aRtRzyGF+vnhOIZALi+K2B2SM/TPEL+6BzxWfKdnKCdI6H2MYeddeX2QceRZ8YpldQ26Lj78wTiJ8D4OtWkja8LiB+jY2vXn5UFLxiVwrEJ2vjOxznadnTfk7Zf8rta202JU45rdjnlCJ/70TIfsWht2ErGMGqHrUTHlI+FzTPssVo+muc97Syymu/1GEB/j0bfOQand44B9M8x/mYJfxOgX2fo4Lag1o3Zwif6ByqtH3MfK3EEdL8leo6RnLeC/sFp4P4huncd8RPF0XnyaH3v3n/43rcfMY3e91YN4XubiU4J7xN7yRr1d+D8NfWz3cOsU60m5bjTxPbMTdEY1v0mFsPK1dauTX/U1m7d72h7k91lL6lrsKaFfejalfq3VrPeNv/S8aqrqs+Kv936jCr+RmzVTnzV3WM0//wo+X6f/HWxc79kvnucr99XG5oquC21sr3+hfRZClKfdPK998LeCuqrfk7yds7fd8b+hRPqmruLjOHKr16+fCPhp67XnzqvxcAi+6JJR2j86zzxZ88ie79/yT16uH4fKi44lL1XETt4hNnHs4J9vMLto9Ten2QcnX3Q83KbTX35VZ/969uJ7NmY18G5S/EskULGqNVmzU62sTj1VFLnnWbNXqastvc/Qc+uk7ZXYy2k/dX4FGl79ewVaffIPBC0u9GEt/skZl8ft/25r8TOPV11G+/6P9jGDf/H2vjOv482HlWd7/77s2sLi6n2mgx8fo2edaK2rq7ByLjXS/5yiB52kj8jew5vDXsOj9oaX2f8Zc7sDWe3T7Z/wNqQj+d83/A9Yd9wGpE/n1z3sGd+6L4P7Y93NSnvzCVrjyq6jui4W5W71UT7uXIkuidEz8tF10RNZm099Zfuox+M1WLm2rh7cri2Vcu/TM+hMlnew/drj7zBziz3yM5R36A/R90tnM1WyNxY9gzm06Rs2Xmtd8EZUv4Mi4E98xl5JmKMYoNnPYn+B2F2BOs2DsaaEMyKYF1kjZxK1s6K4eEZ9DkZK0nTGJqdfNM2qyLfdO3RRL5pPJ/uDcmekxnJvBL2L6orOtek8tD5Ju2DfF/olRjleBJZV28mf1+J1caXpE/a+210vfdpe38P6X/W2K+pPkh5+Zjahp0vv6Dt2fz8vLB/quxXz5KzOSl9Fp7uHy1mz5gbDt5d8TmyVlRY324i5dJ5KrV9yxjlhtQpyg5SViUtn5ZHy6Jl0rJomVOILLQ8bM5aZdbK/EufJY3MU43Dz1NDhqYv0/5B13TauXxNlsnEL/1q0LrtR+0fMhv9U42xXXyejtor9UXfj42O+zfFUh9hOPJIjIZ9YDIupP7jvBLVp0Lu/dJo2k/bnZ+t7Y9Rdmwna9QPTdMW0lgyjSP/icWQk1nc+BmFxryS2VncKfz89hGtDlr6U7HK/rtMM94m/bPynttv76B0DtP0t+f+eaDydTX/tCOXVN+g+Qm6x+m91drI0+8KMvEy6BhFbb6VtBu1+SoD9b/RZ/3+VLOG6Ij2gef/Z/uA52+oD3j+PvrAf2v71f0NtV/d30n7ITE49Rl7UiaN7/K9Yz720jrRtuN7xTRN8dDnVvfzNrwvHsajJ6vPDFxgzzdWKX35VNexkrhnc0KTeq4mjulBi5dEefA9Q8XYl0/pKK/haDsNWpmUjmKTZDFXtdxjk+IITdwQNHuJjHGG6DM14v3IeRUax9TOnqv3CH0hFtc10Hc8kPkqfaYTiz2KsUNY3gXJmSWrGuO1F6ZOVHa0K0oljL9SPdBng76oKImLfN6C6+LG3mtne8r8OVR7qxpHRl7NNdzbuoW3uQ71plf8pa4Q1l79rb17ThkU00b0j8WaYR5FQou9R6nW5/L4Q54V68o3KG5PyBX01dO3vq0gcloj7/PTXsqukL86Z43PtSJ3SVbukuysrMVOvzsY8LmzchYXWDdfX26tD3rom2fpi+aILmoDTje9pC90p2+SszqdQZc3z6b4nXWeFbo3ofn8YZJ1xSeJDPUevzu0Qgm56li+FTWFmXl5mVnO7NzCvGz6Knz19560fxt8/oZG/op89h59g4CP9mdU/vF+tn98/vH52/+4fjNX/Xka4l4aaj2OWueuQEN4FPnP3PfMs/Tb4QiFncQFu7zbHfTNrCPN/+dXJrxFv7fXOWtrAy6Hy0lceWjk5X/+R4dsqr8JE5d4FZ7Gt+H232ryN2wLOf0OL3HFRA+uah/7OQlaGYdzWyCIa+U31ff+QP0dnFpnuDoQrHNoPl4cwYb87FvV9g36HaiOvKeQDGdOt2OnM+ijrxd2NORkO5zBoHMXmn/yH0qvaPJDCUZW/o8f/OgXqv7o62hJnrrATo9D+2GBEbXC96teOsj0X+vxj17/Z+yLlrD8fpczPOr8n5r/ynne/nX1oy+/dNm8tzX9MQscZf7/OlJYodmvp04zXodmyOGg0+UZPv+PEm43qfmrybh9Ff33rdW1y9X86jtwG8j4P7r87638oC3a/tpLekfT/tc/9olJ0fLpW+BHV77/Or9a7ZC/PkiErx5t/e9/4Mqf1P4nvtSzxhN2bNvloNOj4fJnKzmHBuWvH7kL3PGLLFXm7WGv2m2raxtCXof2YzAjyb/vKd8p+u0Nai8Wdzn9Ls8odPii7/P7ovofdfMrZx685v9p9s8loMojfsDpoz8sMGz+j/pXFantd3XNp4xPmj1btYOQIxxQ31Eeqve48mwjzZ/6wL+NF/XndIXpDwyN+GN5++Vysf20t6GrPzIysv7/7MP3ieWTUTBI9EffYT6iHrT7sWn30O9t9GeDiMKjayAX8SNkDCLtMFT+p35+o9p+6tv61bWCa/to9P/hHV99JZp/tLkVZfrb59XfBnXVOkMhB1n5hIOBXaPI/9K279rpt/Za29EzaL6p0zJo/KoJBhpGOBaUHp5Yotk/HfJDtYHb6p1hr8Ptc9aMKP/v/d95Ui0/RHru6M1f+cVT35w1yP+OQv53zto2CfrTGIyi/B8NbNjK6q+24GgZJFU8tVK0f+I1RuWCtp39zXX0+zbndjLVqaeTIJcnNPIJ4JLxt9wv9l/N8zqqRzoV+ePF/iliftYCAb+Dvol9+PwF9RM72fyBcaAaGPkAcOz9Hd/U8ms9cLT6a3902Vck/oO6jmHnod/8p4QfD5V/uFnkuc8+8GVVftX/bx+1/dM4Aw2g0UnQuo03KtOOK7+YmlWxLn/79a79X9hZmB+77mFOl6hovxVK6cin08zyqX6Uz4cNijKV/CWyG00MnwLwPkBvZT/SeQXQc9xm0NMXMLzAoKfneD2gT2R4GNBzfB+gtzO8BdBz/CCgT2f4IUDP8cOAvo/hbYCe452AvozhJwE9x08B+nKGnwb0HL/I8Bnk+4tCcOkS4JPJ6HsBH44nGaN8sgU+KQK+VMDTBLxMwDMEfJ2A2wR8hYAXCfhyAS8R8C8I+AYBLxTwSgF3CfhWAd8l4G4BrxHwWgH3C3hYwHcK+G4Bv0fA9wh4vYDvE/CwgB8Q8B0CfkjAGwX8sIDfLuBHBbxKwI8LuEfAnxTwPQJ+UsCbBPyUgNcK+FkB/6SAvybgnxHwCwK+UcAvCvitAt4r4FsF/IqArxVwsymK2wQ8QcBzBTxJwL2i/Qt4QLR/Ab9NtH8Bd4j2L+B1ov0L+KdF+xfwO0T7F/BNov0L+KdE+xdwp2j/Au4W7V/At4v2L+ANov0LeLVo/wIeFPBWU9QvUR9k5/YM8CdYnjZT1F+J9EcBzumPMXwm9W1CuR0C/yQB7xT4iPhJgU+WgJ8GcmaxH90+K5H/HJCT078mkf+CRH6rGddbGsC/E6ul08243jIAzukzzXi5BWZcb3YzrrcSgU+OgJebcb1VSuTfYsb1tlUiv1si/1nAf/ZY1i4CTv/4bx93A5x/ekC5nM9FARf5XGL4bMCnV5AzT/RjQM5N/MfOx+Bymsfo5eH0ljG4PIljouXmi35P4P91AU8eo5fn1XjmDwX+Ir0VyMPpM4RyC0S7EvBloj8Uyj0k2pXAX8TdAp8iAfcKfB4S/ZuAf0nA60F9LzO7Ckv03yjII/LfLeAi/yagH85/j6S99gn1Win6TyDnAOPTBvhzvEPgs0r0YwJeKs4bAf+fMT69AH+N4X2gXE5/BeCcXt0URfppQoyef80EZrcxej4cT5Lwscbo/VUZ95Mxen/F8XSBj120N8CHhxE2AD4crxT4+ES7AnxauP0APhzfLZHnAODTweeHgA/HWyV8jgM+3XweCPhwvFPC52wM3i9eg+3I/FJ3DG7nPbB9Gf0lodzVov8E/L/M/ExfDG6fVwB/Tq/E4vZpiZXYZ6xebxZ2LylWrzeOp8Ti9mADfKpYPykCfDi+QeCzRvRvgE86u1cP+HC8USLPPsCHr+UOAD4cPyThcwzw4XPoDsCH450SPl2ATzO7dypW377fYO16OhZv97OgXM7nHGh3zuc1iT1ckNhDHyj399yuLHo+HDdbJHZl0fPZMJ7ZFeDD8WQJHyvgk8XngYAPxzMkfGyATz0rtwjw4bhdwqcM8KEHvNR5IODD8UoJn62Az0Y2T3IDPhz3SvjUAz63Mj/TCPhwfLeEzx7Ap2oc60eAD8dbJHwOSvi0SvgclvDpsOj7C59ndFr09s/x0xbcn1y04H6g14L7gSsCn88LfBLj9Hz4fCU5Ts+H4+lxuDwlcbh/2xCH+7fKOFwedxzut2vjcL8dlvDZE4ePm/vi8HGzReBTLM7f4vBxvC0OH8ePSvg8GYfPK07G4fOKLgmfc3H4PKc7Dp/n9Ej0czEOn3f1xuHzrj6JPOb4KF4irjfj9f3lh2z9VRKv7y8crwT0/8nW1VsAPce9gD7I/EktoOd4PaA/zuw5DOg53hiP999j8fi6/riEf0c8vq5/UlJup6TcUwK+XowvjY3iG8R1jYDTuPEhNg8/APBENi4cEvDrxLiKhM8FSbkXBfx5cdxMwNsrMQFvL2sCbg9pCbg9pAP6ZSydAeg5npmA67koAW9fu4R/SQLevmWScjdIyt0i4NeL/icBb6+2BDzucSwBj2M8maDv753M3k4m6Ps7x88m4H7+UgI+7vQl4OOOMk4y7ozDx4vkcfh4YZXwyRyHjxcF4/Dxwi7hUz4OHy+2jMPHi63jcH9YOw4fL8Lj8PGiUcKneRw+XrSMw8eLAxI+h8fh48XRcfh4cVyin45x+HjROQ4fL05K5Dk9Dh8vzo3D4xu94/T97gCz/z6A38f3Mcfp+x2nV8brcU5vHo/3x4zxuP/JBDiPj9jG436pAOCcvkhSbtV4fX8vmszsZ7xe/3bGZ/d4vf45vm883n8PA/lTGH0bwPlewlEgP6c/BnBOf1xSry4gfxVfDwL5Od4tkb9PIv8VgE/jG+QTcPnNAOf0lgm4/CkTwLyd8UmbAObt3B4m4PJvmIDLXw7wVDbeV0rk3wJwTr9VIn8t4L+Qr7MAH443Ano+n94N6DneJCm3cwLej05OwPtLN6CfytYtFwA9x3sk5fYBPr9hcl4B+M+5f0jU8+f0ZoBz+oREPZ8zbN6TAug5npGIy2lPxPt1WSLer6sScbtqTMTtanci3q+bEnG72pOI9+tmifwdiXi/7kzE+/Vpifw9EvkvJuL9+pJE/t5EvF8nTAT7Yow+aSLYF+P9eiIup30i7p/LAX8e194C+HPcK+G/e6K+vny8b5qI62HPRH19OX3zRFwPLRPxdmwF/CcyPR4GfDjeJuFzXKKfUxNx/3l2Iu4/L0j0c2UibifKJNx/mifhdmKZhPvPhEmSONskvF0KJOUWTcLbxS4pt3wSrp8tk3D9eCfh+mmahOtnj0TOZol+9knkbJHo5xDgv4HbFeDD8cMSPscnSewH8H+G+f/TgD/Hz0r4XwB67mbrnYtAzxy/ItGzZTLYB2fzyYTJYL+b4YmT8fEiaTI+XiRPxuVvmoyPp3sA/jbTQ/NkfJzdB3BO3yIp99BkECdkdnJ0MogTcv8/Gdfbucm4fb4mkb97Mm6fFyTy90jkvzhZv15O5+uLyfp9Lo73AXn4PtwVgC/j+whJIJ7D55kA5/SJSXo+E/j+FMCfZ3ZoBXw4fRrAOX1GEq6HzCT8fEhBEn4+xC7w+YS4XgZy3sj2KSqBPBzfCuhrGV4F6DnulujBK6lvraS+B5PwOMmhJDxOclTgUy7GTwR8szi/FfAbxHUrkD+P2ecVID/HlSlRPhVi3GyKno+JzUsTp+j5cDwZ0HcwO0wB9BxPA/QBvs8O6DmeOQX3P7YpkvUvoH+MjYNFgJ7j9imSfZwpeDu2TJHEuwQ+lQLeLeA3ivNPAb9JbMcpeNy1YCoeF62aisdFa6ficbzwVDzuunsq3u5NU/F2b56Kt/u+qXi7H5iKt/vBqXi7t07F2/3wVLzd26bi7X50Kt7ux6bi7W6epueznvV3yzQ9H44nTIvy2SKemwJ8/onHGwH+Ej8PICnXCsrlfNIAzvmkS+TMmIbXd8M0EKdl7VU5DcRpGe6eJpkHAvmz+TxQUt9mSX33Afk5nxZJfQ9I6ntQUt/DAn6zOA8EeuDnUZ4EeuD4KYkeLkzD5xs9Ej1cnIbPNy5J6tsrqVdCMr5eSEzG13FJyfh6ITkZX8dZkyX7+JJyNyTj8/9ySbmVyfj8vzEZX+83JePr/ZZkvF3akvF2OSrRz7FkvF2OS/TTmYyvp7qS8fXUOYmclyRy9kr02SeR84pEn8p0if1Mx9dBadP15f6YrS8ypuv5czxTwr8I8HmZyVkC+HC8TMKnHPDZy/dHAB+OV0n4eKfj+4YHpuPj/sHp+Lh/bDqY3/JzldPB/JbhXdMlcYbp+PirzMDHX8sMfPxNmIGPv0kz8PE3eQY+/lpnSPZDZ0j2Q2fg42/GDHz8zZwhOYczA9f/7hm4/ptn4HrbJ9HbQYneDkn0dlSit2MSvT0p0VunRG8nJXrrkujtlERvyTPx+ad1JhiXeTsCfAU/jz0TjL98HwrgnN42E5enciaIT/J12UwQn2R47Uy8X+wBck5n895mifz7gJycvkUi/0GJ/IcB/81sv7kN8OH4UYk8xyTlHpeU2wn4ZLL4zEnAh+OnAH0ui5eelshzFvDh9Ockcr4mkfPCTNx/Jqbg/TcpBe+/GSlgP4LZgy0F7EcwvCRFsh+RgvuB3Sm4H9iTgvuB5hTcD7Sk4H7gQAruBw6l4H6gNQX3A4dTcD/QloL7gaMpkriTRP99Ev2bZ+F6s8zC9ZY0C9db8ixcb+mzcL1lzML1VjAL11vRLFxv9lm43kpm4Xorm4Xr7cAs3H8emoX7z1aA38r3tWfh/vMowDn9MYk8p2eBeS+z/3OzwLyX4T2z8H6hzNbL+SV23sk8G5ffMlsvJ6dPmI3LnzQbl98K+K/m4w7gw/F0iTwZknIzJeUWzcb9p3027j/LAP1n+Ll6iTzlgA+nr5TIuUUiZ9Vs3H/umy2JO83G+2/bbLDuYPZwbDZYdzC8czZuJ72zcT/QNxv3A0oq7gfMqbgfSEjF/UBiKu4HklNxP5CSivsBayruB9JScT+QnipZF6Ti+g+n4vpvSsX1ticV11uLRG8HJHo7LNFbm0RvxyV665Do7UmJ3jolejsp0VuiFfefyVbcf6YA/FbuH6y4/0wHOKfPsEriWlawf8T3C6xg/4jH/62S/XEg5+1svtckkX8PkJPTN0vkb5HIfwjwn8XspxXw4fhhiTxtknKPSsrtsOL+80kr7j9PAvo/MF5dEnlOAT6c/rREzrMSOV+z4v7TMgfvvwlz8P6bNgfEP/nzL3NA/JPhRXNwO6mfg/uB8BzcD+yeg/uBpjm4H2ieg/uBfXNwP3BgDu4HDs7B/cChObgfaJ2D+4HDcyTrAon+L0n0f0WiN2UurreEubjeEufiekuZi+vNOhfXW8ZcyTnMubjebHNxvRXMxfVWNFey3yTg28RxH/Bfx/RwAPDn+EFAX87Wca2AnuOHJfIcA3y+yfzYcQn/JwF/Tt8pKfekpNxzc0EcnvW77rkgDs/wS3Ml5yXm6eW8j8UBEubp5eF4EqBvYu2bPA+vbwrgw+mt8/D6ps2TnPOZh/uxynl4P9oyD+9H7nn4/q93Hr7/2zgP3//dMw/vj83zJPOZeZL5zDy8Px6ah/fH1nl4f2ybh/fHo/Pw/nhsHt4fj8/D+2OHpF0uSfR/RaJ/Sxqut4Q0yb55mmTfPA3XW0YarrfMNFxvRWm43uxpuN5K0nC9laXhetuQJllHp+HzwFbA/wXW7w4DnL/rpw2Uy+mPApzTH5fI0wX4f5/hpyTlngP8Of1rknIvSMrtS8P7dcZ8sF/A+qNtPtgvYHjJfNy/HZ0P2petQ4/PB+3L8C5A/z0+HwP0HD87XzK+z8fbV7lGz/+XPM5wjZ4/xy3X4PyTAJ8ORp8M+HA8RcIn4xoQf+Z6vgbEn7mer8H1XAX48OeZvYAPxxslfJpBvfh7hfZdg7djC6gvpz9wDd6+ByV6OH2NZJ58rb7cP7L9O+u1ev4cL782yucWcb0swZsk+EEJbkkH+3pMn4npYF+P4WnpuD2np+P2nJkuGX8Bnw/YuqYI8OF4icBHfO9EK+DzFvdvknq1Af6c/qikvsck8isLovg/i3HdBXi9LACPrN8X4PVNAnhkviEp99ACXD8dErxtIc7n7EK9nPz9HecW6uXh+BVA7+b73Ytw/ZsX6flwessiXP+JiyRxTsD/TzyOAfhwPF0iT4ak3ExJuRsAn2fZfLtcwr8S8Of0WyTlVknK3Qf4lzM7OSAp9yDAP2T0raBczueoRJ5jAOd8Tknk3JIhibtm4H7YnYHL783A/XBtBi5nvaTcpgzcD7dm4PPMwxmSc4ZAzruYHjqBPBzvysD97dkMfL56LgOfr3Zn4PPVCxn4fPViBj5fvZSBz1f7MvD56pUMfL6qLMbnq+bF+HzVsliyX7AY13/ZYlz/lYtxvW1ZjOvNvRjXm3cxrrfGxbjedi/G9da8GNfbvsW43lokejsg0dtBid66F+PzwJ7FeLz3IsD/neG9i/F4bx/AOf0ViTwpS/T8n2LyW5fo+XA8bQkuT/oSvNyMJXi5BUvweGnREjxeWrIE9wPhJbgdNi7B7fDAEnz+dngJPn87uwT3AxcluHkpjqdIcPtSvF+ULMX7xYaleL8oX4r3iy1L8X6xdSneL9xL8X7hXYr3i9qleL+oX4r3i/BS3B5OLsXb8fRSvB0vLsXnab1L8fmYkonPozZk4vOo8kycf1Umzj8s4X9Qwv+ohL5LQv+ahL5PQp+QhdOnZ+H0JVm4HZZl4XZYnoXbYWUWbodbs3A7rMrC7dCbhdthbRZuh/VZuB2Gs3A7bMySxJOz8PlzcxY+f27JwuexB7LweexBQP8lZj+HAD3HWyVyHs3C103HJPyPZ+Hrpg5JuU9Kyr2ShfvhlGy8/1qz8f5bkA3OOTB5irLBOQeGl2Tj/rM8G7fbymzcbrdm43ZblY3brTcbt9vabNxuw9m43TZm43a7Oxu326Zs3G73ZEv2HyX6PynR/2mJ3s5K9NYt0dsFid56JXrrk+jNnIPrzZKD6y0hB9dbYg6ut6QcXG9bc/D5mDsHn495Ad7C9lPqc/D5WBjgnL5RIs8+wN/I41qAD8cPSPi05uD99FSOZJzNwe2kJwecp2LrtUs54DwVfz7OhsfxrDbc3tJsuL1l2HB7y7Th9lZgw+2tyIbbW4kNt7cyG25vG2y4vZXbcHurtEnOJ9hw/bfacP132MA5JabnThs4p8Sfs5bo/5JE/70S/V+R6F/JxfVvycX1n5CL6z8pF9d/ci6u/5RcXP/WXFz/abm4/t25uP7rcyXnxAQ+ITEOkAvOyfD3n+SCczK8v+RK9lvz9PXiz6EkAPxN1t8T8/T15fRJAOf0yXmS+FuepD/mSfpjnqQ/5kn6Y56kP+ZJ+mOepD/mSfpjnqQ/5kn6o0QPLXm4n3wyD7eTzjzcTs7lgfMw/Ln4PHAehttDHm4Pyfl4u6Tk4+2Slo+3S3o+3i6Z+Xi72PIl+6H5kv3QfMl+aL5kPzRfsh+aj7dLbT7eL+oBzo+9hPPxftEIcE7fJCn3WD7e7sfz8XY/lQ/OXfD3WuSDcxf8vQf5eLsrBXh9zQCP5XG5Ary+CQDn9IkFEj9QIPEDBRI/UCDxAwUSP1Ag8QMFEj9QIPEDBRI/UCDxAwUSPyDRQ2uBJJ5cIIknF4D9aKafkwVgP5rPqwvwdr8i0b9SiOvfUojrP6EQ139SIa7/5EJc/9ZCXP9phbj+0wtx/WcU4vrPLMT1X16I238lwB/hv2NSiNv/VoBzerek3AOFeLsfLMTb/Vgh2B9n7dJRCPbHGX6qEG/3C5L69gA8lce7JPW9BHBO3yupr3kZbm+WZbi9JS7D7S1pmeTc4DLJucFluL2lL8PtLWMZbm+Zy3B7sy3D7a1gmSTOswxv9+ZleLu3LgPnGZh+2paB8wzcHpbh7d4t0f8Fif4vSvR/SaL/Pon+r0j0b14uWXcvl6y7l0vW3csl6+7lkvMDy3H7LwD4/fx3HJbj9m8HOKcvk5TbuBxv993LJfsFy8H6l7XLoeVg/cvwo8vxdj+7XLJvuFwSb1kuibcsl+wbLpfsGy6X7BtK2v2KpN2VIsm+YZFk37AI1396Ed7uGQBP5c/FF+HtbgM4py+SlLu1CG/3WlBuIf99TIBf5r+PCfhEfrcIyMP57AY459Mk4CKfPUW4HTZL6nUIyDmOPZfaKpHzMJCH07dJ5DlehMddO4twez5ZhNvzqSLcnk8X4fZ8rgi359eKcHu+UITbc08Rbs8XJfZ8SWLPvRL921fgdlWyAm/H2hVRPp8V/dIKvTz893p2r9DLw/HmFZL9JgHfLcYxVuDtdXQF3l7HV+Dt1bECb6/OFXh7nVyBt9epFXh7nV6Bt9fZFXh7nVuBt9drKyTzn5XgHAiPXwH8cf6eyZXgfAh/bgLgnD55JV5umoDT94R0sHQGKNfH9J8pkccGyuX0BRJ5SiTyVK4EcUW+P7ISxBUZXrsSH9eaVuJ2u2cl7n+aV+L2vG8l7n8OrJScG1yJjyOHJXprW4mPI0clejsm0dspwP9bzH+eBXw4fk7gc5c4DwR8nmf0PYAPxy9K+PQCPr9n9FcAH44rq3A+llV6PjHs/a2Jq/R8OJ4k4ZMC+FzD6NMAH46nS/hkAj5rGX0B4MPxIgmfEsCnmtFvAHw4Xi7h8+Qq3M+fAvztfD8F4Md4XAiUy+lfAzin714lOf+wCrfPZDuIS7P+a7WDuDT3M3a8X1cKfPYbIuEppcoelUfE3QKfO8X9LCBPJ38OC8jD8cMSeTrt+LjWZcfHtVN2fFw7a8fHtXN2fFzrtuPj2gU7Pq5dtOPj2iU7Pq712vFxrc+Oj2tX7Hi7b1itH1+2svSW1Xh8e99q3J5bVkvWv6txezi2GreH46txe+gScPE9jedW4+eyXgP49/jzI6vx81o9AOf0favxeayyJop/TjzXLeB3i/M9CX25BN8q4OJ7I91rcHvuXCPZn12D+5mzAH+GjV/n1uB+phvgnP7CGrzdL62RnBssBnFvHjcuBnFvhtuK8X69pRi3K3cxblfeYtyuWoA8Cn9PEZCH420SeU4W4+1yqhj3M6eLcT9zrhj3M68V437mQjHuZ3qKcT9zqRj3M73FuJ/pK8b9zJVi3M8oJZI4bQnuZ7aW4H6mqUTiZ0pwez4A8FvZvOVgCW7PrQDn9IdLJPFbSb1eKwFxXd4vSkBcl+G9JZL9u1LcntNKcXtOL8XtubwUxBtZuVtKQbyR4d5SXJ49pbg97yvF7bmlFLfng6W4PR8qxe35cCluz22luD0fK8Xt+Xgpbs8dpbg9P1mK23NnKd7uiWtxe05Zi9tzwVp9uXNYvNG+Vl8ux0sAvYW9T7gc0HN861pczirAx8DPIwE+HA9L+OwGfOLZeb89gA/HDwh8msV9McCH/55om0TOo4A/pz8mkf+4RP4nAf9H+XMca/X9ZR/LcxLw5/TnGD4L0L8mqe8FUC7/HaCLoNwDLM8lUC6nN6/Tl8vpLevwcpPW6fm38PchAz4ct67TyzmT2VXaOrxd0tfp5eT0GevwdslcJ4nnr8P1UCSpbwmQZz8/byyRcwOQh9OXS+SslMi5RaLPKok+3UCeEv58k0TOWiAPp6+XyBmWyNkoKXf3OtyfNIF6cRtqlsizbx3uf1oYPhXwOSCRswvIw3+v6BTgz/HTEj5nAR/+u4DnJPV9DfDn9N2SevWsw/15Spmev5nvV5bp+XC8qCzK516Bz2q/Oxjwua3pBbbCzKz8ggzrNmfI47YG/NagLTczv8DmXmB11Tr9NdadnmDIR/As25LMJXnWdG84XB9atnSpU2OxpCYQqKn1hAINQZdniStQtzQcCNS6vE6ff2lt7c66xfXBwK0eV9hqc+Vl5niqt2W6XM7MfJunMDunwFldsM2WlZnnysl0ut02W1ZBdd4CRVmxcv6qa2Ytm22/NtW6On3OgjXFCxeVlGYsXrJ27tLMrOx1ObbcvLJ5+csL1qddV1j0iTGxcWPHTZg4ecq0A+avmg+aHzA/Yn7K1Gl61vSo+bD5W+Zvm9vM7eYj5u+Yj5ofM/+r+bvmY+bHzd8zf9983PyE+QfmB80PmX9o7jCfMP/I/GPzk+anzD8xP23uND9jftb8nPmQ+Wvmr5sfNreaT5qtLxnOGF42XLtg4XOmRUQeKg0R5kPDnw13G/cYN/za8DXj140PG1uNjxgfNX7DeNj4TWO34ZzxVeMbhm7j68bzxt8b+o1/Mn5ofMJQ+nXTzBRTTGx8wrjEibxdjPS36cX4r4DfJ8a/BPyA+ByFgN8vzhsE/CviepJ9xhBsKVIuxZcg5XLcDcqleDZSLqfP5uOEhE+ygNtEuwf0Hm73Ej5pAp4r7ucB+o0snSHhkynga8XxA9DP0B+LGsSH64H7O69ZrweKf0mclyv6eTOnTxFwkZ7rYabw2wEjKRfyTxb47EXkMTD6ZFAuxKsAfpDxqhdw9XdrmEE1Cfj3xH1EAX9W3B8C/C18PwbgVXw9CfAefm7AoJenjc9XBLxd1LOAPyW+H2GMnk8PHxcBbmXvW08H5fLfdS8Q8MfE51QB/St8fiDgh0V5AD3//clGAT8q6lki/0GJ/G0S+g4JfZeE/pyEvkdC3wdwO6O3xOD0yQCv4vqX0BdI6Msk9FsAzn/nyiuhb5Twb5bQH5TQt0noOyTyHDQA+2fpVoBbWFyyDeDpDD8G8DKGdwDcy/BOgDczvAvgbQw/DfAuhp+D8vP4KbBz/jvYfQL+uDjeGaP4T8RxzajncwM/jy7g3xX9gIA/LY4vgA8fwwoE/PtifFbAnxT7O+DzAktvEfBj4npbwH8k+gHAh/9mcqOAHxH9AKD/Jo9bCXin6IcB/ZP8OT0Bf1iMFwv4M+K8HPDhfvycgH9H3I8U8JPi8z+Az6ss3Sfgj4j2YIriPxTlkfSvcwDnv0fXI6Hvk/RfS6zEXwGc/z5buoS+IFbiryT0WyT8vRL6Rgn/Zgn9QQn/Ngl9h4R/l4T+nIR/j4S+Lxb3hxaLRP8Wif4l9AUWif4l9Fsk9BaT3r9ZWToR4Hb+/kETGN/5e2QE/F/FOKCA/1j0P4DP55m+ygX8UTEeIeAdov+RyO8FeDN//hngbfy5U4B3sXQzkNPJyj4o4N8U/RKgf52/B1DAvy36JQH/qegHAJ/LfJ0v4N8S/ZKAPyf6YYk9NAKc//5hs4T+oIS+TULfAfAmRt8loT8n4d8joe+T8O8B7Whh64tLAE9neB/Ay/j748x6/iYWH0kW8G+I47KAnxDHZcBnNj9vLeBt4vgL6AtZeouAt4rzhziJP4nD9ZkuoS+Iw/VZJqHfIuHvldA3SuibJfQH4yTzTwl9B8CPcXuT0J+T0PdI6Psk9JZ4if7jcfp0CX2BhL5MQr9FQu8V7ORr4j4isKtX+Xt7BVxc13cA+uaJ+rgNxR9E4jkUf0CMzwrz4XUiLvS7MoQP/BxR3+McMwhPZXiiUY9/16rhVoAvZng6wHelangmwPtna3gBwBsZbgd47ywNLwO4m+HlAJ89V8P7AP5VXi+THp+k4mOVrwE9fHeOsMgQPk+p8+Lxg3DtveSD8dsYvRvgr6v44IY6bsXxbKsmjxnggfEa/2yAzx+Pl3v/eI1/AsA/m4rjf56tlWsB+A0TNf4egMdNxMvdOVHjnwzwO2fjeP8srVwoTwrT50aA/6ekvkVMz2kA983C8bS5WrmJAH9+nMZ/BsD3jMPL7Rmn8c8E+Nfm4HgCs89mYJ+fnUKpo63OtgGUL7J+ZwEG8UfW75oBfhPDOwDeqEpjGtS+hlkaDuPFE6w4/S9n4XgwUZO/DMRtyxQNrwfxx1ZG3wLov8jwDoD/gOHdAK+aopeH81/P9MnjhRxPHafh6QC3MbwM4BMSNNwL8D+maDjfv+J2NG8StSrif/j5Dnb/Feb3OB45lzZWo+e/G9zKmuIbSYwPczWR/eMUDe8dq4/D3sD4c5x/XmD+Mww62M0MTwSu7GlWLv+dSR7fnDhXrGX0U8/0xsfPS7wdVTufNIh+gNkzr2/EPzCclxvxP4la+6YD+8w1anKG+fyD+1tm/xznn19P1ui3st9xTmTyrmf0HOefNxWNvpb9/uMFvr5geuY4/7zP2r18hj5+V8Loy4FD+ZDx75mp5/8kaxeOR/wtk/9Uip7/dYye4/xDfxee0rtn6/mb2bjJ8ch4yviXper538n8FccjfoPpv9uq53+ZtSPH+ecWxv8k+12JMN9fYPQc55+XmPwF7L3uB/k+LmsvjkfOgTH+pxmewc8HMPrTgP51xv8KGxi4H/oxa68rYMC4j/HfN18f389n9Bznn4lMP2ev0e9bfJe1F8f55wnG/zX2HuY2Zp8rGD3HI+tWVV9jBs9PWL32sA2yQwy/kbUjxyP7Yqxc62L9Psfv+DxwsZ4+mdWrbIl+P8PF6DkeOU/D+Lcu1cc9f8baheMR/8Pk5xMdLv9SRg8nQAHG/1C2Xs//ytrlEKA/yPgfztHvPy1k9BznnxxGH7bp6R/lftWmpy9h8pSw97GUM3kyGT3H+edtxv8Ae19HL8NfZu3Fcf75OuPfnK/3t2V8XpGvp1/E2quxQM//HGsvjvPPaca/tlDP/yZGz3H+cTD5ty7T8/8R96vLwDyH0Zcv19PPZfQcj5x7YPKXFOn1/whrL45H5mNM/iT2fBbfY5vF6DnOP0umaPT8eSnux+5n7cVx/tmqzivGRJ6/4fORf2X1OrRKv48yj/HheERv45je2HnAEkb/PGtHjvPPtxn/1jV6/ssZPcf5Zz2jryrR07/I2pHj/DOT6cHKzpWdYvTruR9Yq6d/jLXXxXV6fEqq5pfg+uUA078FLLUSZ2v0dkDfPEs81SDE/eYImwDCJ3eORl8G8BfZ/I2PZ+UM/6lVo68H9MUMb4HrFMaHx335OuZfUjX6DkD/BqPncVY+f5nA6LsB/QQ2j+JxOD58fmm2Vl84346frfGxgCXk52Zp+rSCedQsps8qMGT8iOktHfBZyvUJ8KeZfrwAX8HwZoDvZfVtAuXGMbwV4M2sXp0A134Xc8qgdt+t1mvaIPz3c6g+o5M0Pv2dptJPH0R/C6NPAOuI42yctQN9LmD66QZynrBq9FWAPp/pB4Zi7mF6sALcxPpRC+DzOaYfO6D/M29fgO9keBPAJzK8FeAL52r2lg708w1W34Ogff8jidktWB8Z2LqP93eOT2N4OsCXMrwM4H2T2foC4GcYfTPAL7J1YhvAH5qo4V0An8flB3gyq28PqG8ba0foxywMh/GxIGtfGNe6zNrRC/AdDG8G+EusvdoA/mmGdwF82lwmP8BbmD13Arsaw+rbCe2T1asb4H9g9mkF66xNrL5KrB7/d1YvK8Cv4/YM8Ge5PQO8nNszwONZfVsBfg+vF8D7eL0AvpP3U+Bwf8X7KcDXMNwO8Ge4fwZDVQKzNyvw859hdmsH+AquN8DnCaYHO8CLud4A3sHGo2bAv4P1ozaAPz2J9ReAf8T0CeNXOxneBvC3mT67AO5jfrIc2M+/MX1WAX3m8nEE4MfZ/KEJ8MlkemsF9G1MP50Az2N4N8Bf5X4AyP8p1o48Lsf1cxvTczrAH2R4GcA3Mv4wvvef3J8AfCvDywDeyftdnB5P53YL8G/zfgfweQyvAvhDvN8BfAGbb3wLhIZOMT9zDLTLalbfVsDnF6xenQDfxPspwL/P6wviaTN5fQH+IK8vwKdyPwz06WfzfL5/w8/rf4nVF+7rfCsV31/QRlN8o8aE7DtouEmCmyX4GAkeI8ETJHiiBJ8kwadI8GkSfPC8y6/Gk6PBsWTdvsyMQfRxjD4Z0LdYtfkbD2+s1+3XRPHIflOqRt/A94d0+zIzB5W7ldF/gcvB7V/t17OicagEcR9n1iA+v56t8WkBfG5m+AMsPV23PyKzqxkSPc+U4LMk+FgJPnif6+0JVFfR/Qsef545SUGtZ0wijj88XuPD/R7n8+PxOH3TRFYuo+f7KmuZPHy/YwvrCj8Zi/O5RiLP/0vC8ecn4viAhL+XNNwk4+D4/4sS+odTNHoYz39Vos8eCf6qpF7tEvo9Evx5CR+fguO3SHB67maSsO9wiOlhRxLFozl4+OyAikf9DO+vN0rkLJPg7ZL2qkrA8VwJn7GsHeH+QgJrL7iPcEzC5/5UHD8ooa+V4C1GHE+Q0BdJ2rFcwme1xP6/NEWrL9wHeYjpB+53tErkeYbxgfsdLzE+cF/jfUYP9y/GzNBwuE8RTtZwuB/xTUYP9x1+K7GT307T6OG+Q8JMDYf7C5NYuXAfwc7o4X7BNxk93Bc4zOhh/P8TErvNmKrRwzh/EasvjOcfZeXCuP13WLkwPv+vTA8wDv8rxh/G20sZPYyrb2Vywvh5HeMD4+Sfl9jnCiY/jJPXMvlhPLyb0cO4dzejh/HtnzM5YRw7ntULxqsLmN3CuPQy5h9g/PkPkv5lnoLjZ1Jw3Cix291MThh//kAy7pyT8GlgfGCc+T6mHxhPzpPY59YJOL6d6QfGmQ9IxpF4yXzgQyL/XGM0/ryF4U6J/VRN0sajSLyG2blvHE5/J2mvicI8ip839ap4dN7Ll4v3qvi0QXi5hP/XVP28M6A4j9wp4teP13D/HeHv6NazEzX8wu3Zv9IHjjX8aMcLj+rWueM0fHHoFd3i4ISRzU9Y/bls/QxPBjg9D6y2l1FfrxsZng7wPWM1PBPgv4llfhXg6xm9HeBFjH8ZwOl71dT+yJ974ftcYzR8C8D/zOirAH6B0XsBbmdy1gP8MKNvBHgdw5sA3szKbQY4XWdSvAXKw/CDAP8Wk6cV4M8z/m0Av4nhxyAfxr8D4N9h8ncCfAwrtwvgn2XtchrgvQw/B/Ag49MN8CwmTw/AOxifSwB/kNknP+/H130zGL0C9mVeY/Rwv6Y6ntk/P7/O1xdxzP4B3s7orQD/Fwuzf4DXMfpMgFcw+gKAT+T2D/DXGJ8ygE9jfMoBXsLk3wLwEwyvAvi/MT5egF/Lyq0HeC/j0wjwMQxvAvhbkvFFWeIPhD1LavwNS+qDgXpPMLyLQRt8/oZGZUnQU+tc4mn0hZeEPY1hlvb5I2lXoK7O4ycXKlZfS662hUKKw8Eee6eX20O76sLObY5QOOjz14Q0Jo4oXlNfuyjkcTl2+rY5SNm+ap8n6Ah6anyhsCcYpXYFXSOgrgu4ff7qgKJjr+iys1rQCixxOFzVPofL63FtZxVft/HGxaGwk6bp8/cOp9tNalKjaPTV4aDT5XGQ/3X1gVqf38OYUQ2S5PaA3+VZEvb6Qg4iSEOtR1DwtgZfrXuxz81yuJ1h55JIRbY5vB4nuRXyEi0ROckV/1ZrQTIFaA6xRYS0qn0tvaaSjOVuz06HMxwOOtyeamdDbdjhbiAtG0GrA7VuB2luP4a7agMhD7jh84c9/pCPQK5aZyhE2BLxAiqBj6iDJ1l1gs5wINomRMfbPbuUQLWDmxi55XQ7djqDPue2Wo+jISfb4QwGnUJ5rnqiYl9NjYcW7fY0Ru80ENlCnvoIHK2eI+QN3KboqyZg0WppYKRKWhKWqKFeZ33Y5yK5SJWoNWvoTl8w3OCsdRDjrw8QFh4tiwfcrr+tFtzxN9Q5bnPu5EnGnUvi43gdqZLPUR307GCyNQSDpJM5wp66elYjX3VgkNw7GjwNHsYhQFsgvKuepb27tgV9bgcr0OOvIZar3VGFVK88frU1tOudtDxXnZsRBW4j/EMN9fW1uxz1DWHSnxq2hZx+wtDvJnkifchR7fTVOpzbAsGwsp1acKCB1I5d0iudhTT4IzZCOdwauR3t2FISYGOy/MPk1oRWG5dTbA97VfO8LRDcThhU+/kN2sdYr+aQq9bj9DfUA3SQUS5xFthsrhxnfmaBy+Px5HgybbaCAptnW2FObmGBu9DNcyLGO7q8wMhHnFnfGUacDe00I86Ndq4R5x66E46azaDOOmIO+k492trDzj/i/MBJjLzNoDMZuYVxp3M19hF1TiOvod6JjVyzMmc3Yg4RpzjiHILzHHkenZMdcTadC6NeasQ59Y6JZPdctWcafWbRNY0qt+CbRpVvsHMaVXbdRGOUecW+OTqZdZ1zdEpWe+fVaoh1z1Flx/vZqFhoHW1UWXhPG12maFcbVT5dXyPT122e0fr3sK+OziIa/K4R53Q46hrIYsNBJxyKN6hxUBM6cZjCgw1+Rz1ZrnjI7XDQ73KGlduc28msup4K7PKQ1Vhk8gxHXFKUsFIL7QpVh8ikqC6w0+Oo9hElR0AXmRKFoyAXiqyTgmEyffLXqHCkHOnYPJhEHHejdyNjqr7K9J5vG1FOSLRdARU6noCqZQjpQcsan2ewksR72+uctbUBl8PlJBPGkKIuVrKJtqnGXd6gXkh30EdUqi5A1SUcndjgs15CQ1alQ9xlHIakYGtrCUV9rTNcHQjWMalQ9lEBsXm3XkgJBRBUSqUTFqXaRvS83eevid5U34U3jOD61QCm1+G0OpxOhftQpyPT6HD6HIk2R6LLYTUpMmFrHXVpoy14Iuuf6tqGkJeDYgnRnhLtbYO7qaMmGGioh92UoaCbMjTSTVla549EiHkjDYrGDISxU+2Y5GsIUxGWfri96AkkRgOJUMsRiaKxFjJeY21EPI3WUINXorRWtR4/W05vCwRoYEuNVZEc2tpbcYDFeMRXu5x+l4fcrw8Sz7Z98CwyUpw2FVAhbRxq8FMpWUK9FKNmDgcvocYTpq1FRCc1YjSh2sBt9c6w1+H2OWuUkFp4tRLy84sQEas6IqPTFSY9Cg0DqVJRpmr8SbMAHn6KpOD0Fp224tNROM2UTB+xaeGg6R4yjROmZ5Jp1xDTKWGapJv+wGmN0DMjS6dB45rGWICRYvUBH9qu23Y5/M46IRsVibXxrWGHEBshoBj/jJDoYyV6++PzEl+IVk5/L0RK1yodLZyltxOVeyJ2y7xCwE86k5vAdZ46bcB2aIO3GrlFZnQKrZ+mSa1RSV1pWNvpdwslck1HQkyDEI2lL0rBg7qjjwddVSDo6iJAow39XGXM5yqDPR83yvMxwjujjetcdUBn1JGcqwjhjCJ2c5VBm1FHaz5GmGYU8ZlRBWZGG5G5ilDM1cRgri74cpVRl1GHW642znJVAZbRR1auJqQymljK1QZRPk70ZDRhk9HFS0YdKLmaCMlVhEbo3Fpbgw/ODERQd0FrHG71m86rPY5CJc29pFD9X6D+zyf/G5fkqtdZNjVh0xI5aiJHS2SriWwtkaUmsrREpprQ+LJCCtSE+r9A/Z+v/s9T/2flFqglagmbmrBpiRw1kaMlstVEtpbIUhNZWiKzYKjd1SUqqVa4Kke+eqn+z1f/5+VrcuSrcmgJm5qwaYkcNZGjJbLVRLaWyFIT5L/DcePG9TfcWOpYX+IIuepY4CgnUyPLVMm0IlUZ8lQZ1P/5efReXp4mg5rI1RI2NWHTEjlqIkdLZKuJbC2RpSbIf1EGt4f4RHcoJ1OjydQKUWurCpCrCqD+z1f/5+VqAuSqAmgJm5qwaYkcNZGjJbLVRLaWyFIT5L8oAPGVZAaak6mRZGps6bX6r9Cmlq/+z7cpZM4TDqh2G6r3uPJUOIt+EZm1RK6ayNUSNjVh0xI5aiJHS2SriWwtkaUmyH9RLjpVz8nUCMjXUIajlUIp1X+FOarM6v/8HFW2HE02NZGrJWxqwqYlctREjpbIVhPZWiJLTZD/omzEauqcNT5XTqZGlKllp9fqv8JsVQL1f362KkG2JoGayNUSNjVh0xI5aiJHS2SriWwtkaUmstgdrTztPr1W/xVmqeWp//Oz1PKytPLURK6WsKkJ8l9vfyFX0FdP57M5ORpdjkrHEtlqIltLZKmJLJbQRNEg9VoVJVMVRf2fn6mKkqmJoiZytYRN/SL/RVFqyTrYH/Lk5Gg0OWoGlshWE9laIktNZGkJ9j9Tefjt6LvA6Dsp6V9O9Bkv4/aJRuWnn5hPn4MxN25SlF+R637+WJRronKXSfuNroSbFfWaPjcx4TrteYtOcv2DpTHKnSnaqwLeIHkbyXWnWVHeJNc52qsIlHfJdS0phz5L+iG59tPrRqNi2jBfKaV8yPUEdt1FrmO2JKhPxHST69kEV5+O2WVUHp+kvUHOSq7TmuJV3E6uFzCaKnL9SvlY9bqJXE91am+QayXXq3hZ5DqlQMO7yfV6zv92o3ILu7aS6x+mxit3Ejnt5Lrx+TilkNadXHsZn6Y7jNHHd+h5NEJL89LnF3cSmjFEn/SRhleXR99ix2WjR+e/5dVwqttVXH7ydze7bhKOIgcmRsqKryfX9xKaNMKfvnP/T48ryg52/xDBQ1Rm+t4Ict1A9Uyf0WE4ba9fMJw+KneB05PrPk5PrhOuZ/T09xvYNVX8YnZNz5AuJ9e0XHoec/31Wl56tnELw6lWbiXXt1F6ct1IrndRenL9zwynZ30fZTh95O6HnJ5cn2JlNZHr33N5yPWHXB6i4LiN85XPVBMdkuvp5PoOSk+ur2XX9N0G+eya2uE6dk2f6f8MpyfXDZyeXH+R0xNbfXijJhs9q9q2UZON2vDj7Jo+6/wSu6YHZ3s2anqgzyj/aSOTn1zHbJqv/Aupq/AsrDHI2oz8H8ft4y7W70qjjzEaw0PQCU+NGXcOQfeKQNco0hnkdLcPQfczgW73EOWmRR+7NH6W0M0keiBNaKbnFZdsmh+pZ+Gm+ZF+sZZdUxu+aVO0X7jJNbUSqkLqB3hZvC9bxcfpyKeL6ac7ek48hj7qsWuT9qDIHvJNi/+Sxlf5KvmmGVs1GZUjm9Q+rDxBvulp9mfJd2y0AJXXi4zXbxmv9xgv7clVjWZsuUYzs1yjySzXaErLtfI+Va6V5yPfXMYQy/M5lucBlue7LM9pludyuSZj7A2ajDNvmC++DkDVwz8xvyS8nil+0bwIgdq26+Zqbb+A5Kdt5pun6S7/BlWOhC8QHqvZ9Y+fUpSb2bXtoqL4BXyPgD8k4I8JeKeAnxHwYEZyBO9i136C/06g7xXozRVRfHxFFJ8u4EsEvETAtwg4e4eGartzrp2v6qGO3X+I1LtZyPd14fpxgcdPBfw37PqOPyrKfwl43GbtOsZtUNI2R/Fc4bpkc5RnpYC7heuwQPN5AT8gXH99M16/doI74xXlOLv/GKnfvwvXvB/T7+WvTlduJdgvX9bGtrcY3TFGZwB0cZXa/e+R6/ns+qW39OVz2gJ2/wlyvVm4Fv0Ip1XeHK/6CR+j6yDY3UKeB9j1hCSD8h12Te3m6cqoPv5TuAYbujvVxSSZvau7D8p2dXOEhnjVPRH1qt7pUr8D9SGlmm3Ik1W9wq6CDX51V4QlXX56KiZITxIHGlxe4XxtgMyP1X1Fha4U1LgnuaPGTJU6ZyOZc9Y6dznqQoovFJnKe9xcBHoKQA1eVNfS7RaxFlQwGkvXnQiugQClAKeDawZDESrhrHANglG6aNXUXFQ4AAU9Oxo8fpeWitafMhT2MehN/eFfSiAeFAgPPjZcg4GAUttZqsFArZ5YM9E74QbapI7bfGEv23SMbCTQbQGVo7NW1T9tPZomrVXvCPlu18oTjxiEQJreR04ihHBYoI4e7gjJQHXvpka8kB/YEO/qzmrU8Nakh0LoFh+PNKkbmw00DuPh/aDeGXTWhbBAjRoxcrgDfo/iD5CFYS3bJvX6ajSlDk57qnXb0URmv/oswtqK0hscqzeUVlRql58qrdikXW3YdLN2cf36Eu2ibP26Mu2qvKJ082btsqJ0Q+nqzaWMdPUW5ab1axwbNzmKN11fXnr95tWV6zdtVDEV2KgBjptXfzILRbNVtHx18SdKKx2V668vFdPrN1YS2vWVnxRBWvCNpRuLdeCmm0orSirW36TLTqUrval0Y6Wj+PqS6BWRdmOpkFy7aUNJaYWjeMOmzQi8iYgroKuLi4kq1q9Zv4GI5VizadNmUviwBGvXChSV6gUoTQVBWVR+Z1B8riB6pgY/iS/ZjsWPv0t2WAefo0c2agc/UoDsK4Pz8XAfNno8X9j2RZ9CwPeipQ8xwK3sIbYu8UcXkCcAsA1n2ZMJg4Ov8icLhtjPHsQXPIwB9+Lh4wzwAYlBG/DgQYvoQw7CTjp1IA71AIb8sYGhHkgY9jTeSHe4tV3oIc6M4AeRZLvksqNgg098YGcZrvrZlr/I51fsXXXwTTx2/hwqfF4bvo9Dkn83+wavPxr0JqDN7NlW+MYf/h4B+P54+B5I+vy0YYj8VeB9R/CZvCMsP/xdgUss39mkofMvY3WKEVe6wguuSuALOQGDjZH84D0VXlxfsPz1kvw3SPLD9CIDnr9ihPnfZzZhB3jX7ex9A/dq33NYGRbw3iI74wnbuS1GK+nrkvL5N/09adOGgYA+NKcoa2M1isvDyP8NifwF7MUO/HnOOczGofwuBbefzV79+2xk8jdIyj/GyufvGZ3D8sDycyXtf9arf7+MrP9mSspPjh9c/0Sk/PmS8i0+/XtsZOVbJeW3sPLLhPInIeU3GPD851j+lgnR/GYk/88k/qPAh/sbmH5WUr53hkFXDi1/ClL+DyXl20dY/vck5Tch5U9Dyv+FxH+XsfK/N0z/oe4xFsl/xYf7b9j+ZbL636p/7wQcl/inWFL/g6z+mUL9ZyL13yKpv+LXv89Mpv9tBrz+Tcz/pQ1Tf4NEf22364YRafnjDAr6dr2uGfg79yD6qEFB38LH87ct1NI0NEl/bxvqj74XEHtbXz0LIv+HYejyH5TkX8d+9Clr7tD5z0jq3+jT0OJJQ+f//2y9VEQ='}
+        expected={'dc_vibrator.ko': '50fa228e702684fc1b89ad11b3af184689abc3690f393231c6243ca64cade790', 'sec_vibrator.ko': '7fed8a36f2b09a5bf829178923f81a157cbd20fe2e60ccf03e37f327e8d62b58'}
+        d=p('r22-stripped-modules');d.mkdir(exist_ok=True);results={}
+        for f,s in blobs.items():
+         old=cand/'candidates'/f;new=d/f;b=zlib.decompress(base64.b64decode(s));assert hashlib.sha256(b).hexdigest()==expected[f];new.write_bytes(b)
+         results[f]=elf.verify(old.read_bytes(),b)
+         # Kernel symbol CRCs and modinfo are verified independently of the ELF-section comparison.
+         def run(*args):return subprocess.check_output(args,text=True).splitlines()
+         x=run('modprobe','--dump-modversions',str(old));y=run('modprobe','--dump-modversions',str(new));assert sorted(x)==sorted(y) and len(x)==(19 if f.startswith('dc') else 50)
+         x=[s for s in run('modinfo',str(old)) if not s.startswith('filename:')];y=[s for s in run('modinfo',str(new)) if not s.startswith('filename:')];assert x==y
+         results[f]['crc_count']=19 if f.startswith('dc') else 50;results[f]['modinfo_equal']=True
+         if f.startswith('sec'):
+          x=run('modprobe','--show-exports',str(old));y=run('modprobe','--show-exports',str(new));assert sorted(x)==sorted(y) and x;results[f]['exports_equal']=True
+        (out/'boot-review'/'module-size-fix.json').write_text(json.dumps(results,indent=2));print(json.dumps(results,indent=2))
+        PY_STRIP
+        cat > boot-stage.py <<'PY_BOOT_STAGE'
+        import pathlib as P,struct as S,hashlib as H,subprocess as SP,gzip,json,re,sys,collections
+        p=P.Path; out=p(sys.argv[1]); cand=p(sys.argv[2]); out.mkdir(parents=True,exist_ok=True)
+        sha=lambda b:H.sha256(b).hexdigest(); u=lambda b,i:S.unpack_from('<I',b,i)[0]
+        def pad(b,n):return b+b'\0'*((-len(b))%n)
+        def align(n,k):return (n+k-1)//k*k
+        def dec(b):
+         if b[:2]==b'\x1f\x8b':return gzip.decompress(b),'gzip'
+         if b[:4] in (b'\x02\x21\x4c\x18',b'\x04\x22\x4d\x18'):return SP.run(['lz4','-dc'],input=b,capture_output=True,check=True).stdout,('lz4-legacy' if b[0]==2 else 'lz4')
+         if b[:4]==b'\x28\xb5\x2f\xfd':return SP.run(['zstd','-dc'],input=b,capture_output=True,check=True).stdout,'zstd'
+         return b,'raw'
+        def enc(b,c):
+         if c=='raw':return b
+         if c=='gzip':return gzip.compress(b,mtime=0)
+         args={'lz4-legacy':['lz4','-l','-9','-c'],'lz4':['lz4','-9','-c'],'zstd':['zstd','-q','-c']}[c]
+         return SP.run(args,input=b,capture_output=True,check=True).stdout
+        # Exact malformed terminal record from R20. No arbitrary skipping or repair.
+        BAD=b'070701'+b'\0'*88+b'0000000B'+b'\0'*8+b'TRAILER!!!\0\0\0\0'
+        GOOD=b'070701'+b'00000000'*11+b'0000000B'+b'00000000'+b'TRAILER!!!\0\0\0\0'
+        def parse(b,repair=False):
+         repaired=False
+         if repair and b.endswith(BAD):b=b[:-len(BAD)]+GOOD;repaired=True
+         pos=0;records=[];archives=0;active=False
+         while pos<len(b):
+          start=pos
+          while pos<len(b) and b[pos]==0:pos+=1
+          if pos==len(b):break
+          assert pos%4==0 and b[pos:pos+6] in (b'070701',b'070702') and re.fullmatch(b'[0-9A-Fa-f]{104}',b[pos+6:pos+110]),f'bad CPIO at {pos}'
+          at=pos;h=b[pos:pos+110];v=[int(h[6+i*8:14+i*8],16) for i in range(13)];pos+=110;n=v[11];size=v[6]
+          assert n and pos+n<=len(b) and b[pos+n-1]==0
+          name=b[pos:pos+n-1].decode();pos=align(pos+n,4);data_at=pos;assert pos+size<=len(b)
+          raw=b[pos:pos+size];pos=align(pos+size,4)
+          assert pos<=len(b) and (h[:6]!=b'070702' or sum(raw)&0xffffffff==v[12]);assert not p(name).is_absolute() and '..' not in p(name).parts
+          records.append((name,at,data_at,pos,h,v,raw))
+          if name=='TRAILER!!!':assert size==0;archives+=1;active=False
+          else:active=True
+         assert archives and not active,'incomplete CPIO'
+         return b,records,repaired
+
+        def replace(b,expected,replacements,repair=False):
+         b,rows,repaired=parse(b,repair);res=bytearray();cursor=0;changed=[]
+         for name,at,data_at,end,h,v,raw in rows:
+          if name not in replacements:continue
+          assert name not in changed and sha(raw)==expected[name] and v[1]&0o170000==0o100000
+          new=replacements[name];head=bytearray(h);head[54:62]=f'{len(new):08X}'.encode()
+          if h[:6]==b'070702':head[102:110]=f'{sum(new)&0xffffffff:08X}'.encode()
+          res+=b[cursor:at]+head+b[at+110:data_at]+pad(new,4);cursor=end;changed.append(name)
+         res+=b[cursor:];assert set(changed)==set(replacements)
+         final=bytes(res);_,after,_=parse(final);assert len(rows)==len(after)
+         for a,c in zip(rows,after):
+          assert a[0]==c[0] and a[5][:6]==c[5][:6] and a[5][7:12]==c[5][7:12]
+          assert c[6]==replacements.get(a[0],a[6])
+         return final,repaired,len(rows)
+
+        def vendor():
+         b=p('vendor_boot.img').read_bytes();assert b[:8]==b'VNDRBOOT' and u(b,8)==4
+         page=u(b,12);assert page in (2048,4096,8192,16384);hs=u(b,2096);assert hs==2128;rs=u(b,24);ds=u(b,2100);ts,n,es,bs=S.unpack_from('<IIII',b,2112);assert n==2 and es>=108 and ts==n*es
+         start=align(hs,page);dt=align(start+rs,page);ta=dt+align(ds,page);bc=ta+align(ts,page);end=bc+align(bs,page);assert end<=len(b)
+         table=bytearray(b[ta:ta+ts]);ram=b[start:start+rs];new_ram=bytearray();r=[]
+         expected={'lib/modules/dc_vibrator.ko':'e2559fc7cb8377bdb8bea4724b2db4a5d48178658474774936938108556aca11','lib/modules/sec_vibrator.ko':'33a74431a6bfc0d842d7614a3cb6274efc30027d213d36538d9eaa7fdb9225b1'}
+         reps={n:(p('r22-stripped-modules')/p(n).name).read_bytes() for n in expected};old_cursor=0
+         for i in range(n):
+          size,offset,typ=S.unpack_from('<III',table,i*es);assert offset==old_cursor and offset+size<=rs;old_cursor+=size;f=ram[offset:offset+size];raw,c=dec(f)
+          if i==1:
+           assert typ==3;new,repaired,count=replace(raw,expected,reps,True);assert repaired
+           original_size=len(f); options=[('standard',enc(new,c))]
+           if c in ('lz4','lz4-legacy'):
+            for level in (10,11,12):
+             args=['lz4']+(['-l'] if c=='lz4-legacy' else [])+[f'-{level}','-c']
+             trial=SP.run(args,input=new,capture_output=True,check=True).stdout;assert dec(trial)[0]==new;options.append((str(level),trial))
+           if c=='gzip':options.append(('gzip9',gzip.compress(new,compresslevel=9,mtime=0)))
+           for _,trial in options:assert dec(trial)[0]==new
+           method,f=min(options,key=lambda x:len(x[1]));assert dec(f)[0]==new
+           (out/'vendor-compression.json').write_text(json.dumps({'original_fragment_bytes':original_size,'raw_before':len(raw),'raw_after':len(new),'attempts':[{'method':m,'bytes':len(v)} for m,v in options],'selected':method,'codec_unchanged':True},indent=2))
+          else:
+           _,rows,_=parse(raw);count=len(rows);repaired=False
+          S.pack_into('<II',table,i*es,len(f),len(new_ram));new_ram+=f;r.append({'fragment':i,'compression':c,'records':count,'trailer_repaired':repaired,'size':len(f)})
+         assert old_cursor==rs
+         header=bytearray(b[:start]);S.pack_into('<I',header,24,len(new_ram));payload=bytes(header)+pad(bytes(new_ram),page)+b[dt:ta]+pad(bytes(table),page)+b[bc:end]
+         # Verify unchanged DTB and bootconfig, table offsets and capacity relative to original artifact.
+         nd=align(start+len(new_ram),page);nt=nd+align(ds,page);nb=nt+align(ts,page)
+         assert payload[nd:nd+ds]==b[dt:dt+ds] and payload[nb:nb+bs]==b[bc:bc+bs]
+         (out/'vendor-size.json').write_text(json.dumps({'original_bytes':len(b),'candidate_bytes':len(payload),'headroom_bytes':len(b)-len(payload),'within_original_file_size':len(payload)<=len(b),'actual_device_partition_size_verified':False},indent=2))
+         assert len(payload)<=len(b),'candidate exceeds original image size; partition capacity not confirmed'
+         (out/'vendor_boot.UNSIGNED-REVIEW-ONLY.bin').write_bytes(payload)
+         return {'fragments':r,'original_sha256':sha(b),'payload_sha256':sha(payload),'original_bytes':len(b),'payload_bytes':len(payload),'avb_footer_not_reused':True,'dtb_preserved':True,'bootconfig_preserved':True}
+        def boot():
+         b=p('boot.img').read_bytes();assert b[:8]==b'ANDROID!' and u(b,40) in (3,4);v=u(b,40);page=4096;ks=u(b,8);rs=u(b,12);assert u(b,20)==(1584 if v==4 else 1580)
+         start=page;rd=align(start+ks,page);end=rd+align(rs,page);assert end<=len(b);old_kernel,c=dec(b[start:start+ks]);new=(cand/'candidates/Hunter-M14-Image.NOT-FLASHABLE').read_bytes()
+         assert old_kernel[56:60]==new[56:60]==b'ARMd','unknown kernel layout'
+         # Reject possible appended DTB or other payload instead of discarding it silently.
+         def check_image(x):
+          image_size=S.unpack_from('<Q',x,16)[0];assert image_size and len(x)<=image_size,'possible appended kernel payload'
+         check_image(old_kernel);check_image(new)
+         generic=b[rd:rd+rs];root_markers=[]
+         if generic:
+          raw,_=dec(generic);_,rows,_=parse(raw)
+          root_markers=[name for name,*_ in rows if re.search(r'(?i)magisk|kernelsu|(^|/)ksu|apatch|(^|/)su$',name)]
+          assert not root_markers,'root-related generic ramdisk entries present'
+         compressed=enc(new,c);assert dec(compressed)[0]==new
+         header=bytearray(b[:page]);S.pack_into('<I',header,8,len(compressed))
+         if v==4:S.pack_into('<I',header,1580,0) # Original GKI signature cannot authenticate changed payload.
+         payload=bytes(header)+pad(compressed,page)+b[rd:end]
+         assert len(payload)<=len(b),'candidate exceeds original image size; partition capacity not confirmed'
+         (out/'boot.UNSIGNED-REVIEW-ONLY.bin').write_bytes(payload)
+         return {'header_version':v,'compression':c,'generic_ramdisk_preserved':True,'root_named_entries':root_markers,'original_sha256':sha(b),'payload_sha256':sha(payload),'original_bytes':len(b),'payload_bytes':len(payload),'avb_footer_not_reused':True,'rootless_runtime_verified':False}
+        if __name__=='__main__':
+         result={}
+         for name,fn in [('vendor_boot',vendor),('boot',boot)]:
+          try:result[name]={'status':'UNSIGNED_REVIEW_PAYLOAD',**fn()}
+          except Exception as e:result[name]={'status':'BLOCKED','error':repr(e)}
+         (out/'boot-preparation.json').write_text(json.dumps(result,indent=2));print(json.dumps(result,indent=2))
+
+        PY_BOOT_STAGE
+        python3 boot-stage.py "$out/boot-review" "$cand"
+        # No force-load, no module signature or CRC bypass, no AVB signing or flashing.
+        python3 - "$out" "$cand" <<'PY_MAGIC'
+        import json,sys,collections,pathlib
+        p=pathlib.Path;out=p(sys.argv[1]);cand=p(sys.argv[2]);config=(cand/'resolved-config.txt').read_text();rows=[('vendor_dlkm/lib/modules/input_booster_lkm.ko', '5.15.197-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/a96t396.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/abc.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/abc_hub.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/acecad.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/acpm-mfd-bus.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/aiptek.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/blk-sec-common.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/blk-sec-stats.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/blk-sec-wb.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/cdc-wdm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/cdc_mbim.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/cfg80211.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/clk_exynos.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/cmupmucal.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/common_muic.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/cpif.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/cpif_memlogger.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/cpif_page.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/dc_vibrator.ko', '5.15.211-android13-8 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/debug-snapshot-debug-kinfo.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/dev_ril_bridge.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/direct_dm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/dma-buf-container.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/dropdump.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/dss.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/dw_mmc-exynos-sec.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/dw_mmc-pltfm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/dw_mmc.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/dwc3-exynos-usb.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/ect_parser.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/ehld.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/ems.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-acme.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-adv-tracer-s2d.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-adv-tracer.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-afm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-bcm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-bts.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-btsops8535.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-chipid_v2.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-cm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-coresight.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-cpu-profiler.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-cpuhp.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-cpupm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-dm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-drm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-dsufreq.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-ecc-handler.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-el2.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-getcpustate.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-gpu-profiler.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-itmon-v2.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-main-profiler.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-mcinfo.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-mif-profiler.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-pd-dbg.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-pd.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-pd_el3.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-pm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-pmu-if.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-reboot.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-s2mpu.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-sdm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-seclog.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-seh.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-ssld.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-tzasc.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-ufcc.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-usi_v2.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos-wow.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos8535_rt5691.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos_acpm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos_devfreq.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos_dit.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos_mct_v3.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos_mfc.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos_pm_qos.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos_thermal_v2.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exynos_tty.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/exyswd-rng.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/fimc-is.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/fingerprint.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/fingerprint_sysfs.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/flexpmu_dbg.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/fm_s620.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/focaltech_ts_ft8720.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/freq-qos-tracer.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/gdc.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/gnss_mbox.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/gnssif.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/gpu_cooling.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hanwang.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hardlockup-watchdog.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-a4tech.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-axff.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-belkin.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-cherry.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-chicony.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-cypress.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-dr.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-emsff.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-ezkey.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-gaff.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-gyration.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-holtek-kbd.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-holtek-mouse.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-holtekff.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-kensington.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-keytouch.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-lcpower.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-monterey.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-ntrig.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-ortek.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-petalynx.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-pl.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-primax.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-saitek.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-sjoy.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-speedlink.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-sunplus.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-thrustmaster.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-tivo.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-tmff.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-topseed.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-twinhan.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-waltop.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-zpff.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hid-zydacron.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/hook.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/i2c-dev.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/i2c-exynos5.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/i3c-hci-exynos.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/if_cb_manager.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/imgloader.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/irq-gic-vh.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/is-actuator-gt9778.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/is-cis-3l6.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/is-cis-gc02m1.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/is-cis-gc02m2.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/is-cis-hi1336.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/is-cis-jn1.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/is-cis-sc201.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/is-device-eeprom.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/is-device-otprom.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/is-flash-sm5714.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/kbtab.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/leds-sm5714-fled.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/lvstest.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/mali_kbase.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/mcd-panel-ft8720_m14x_01.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/mcd-panel-nt36672c_a14x_01.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/mcd-panel-nt36672c_m14x_00.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/mcd-panel-samsung-drv.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/mcd-panel-samsung-helper.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/mcd-panel.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/mcu_ipc.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/memlogger.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/mfd_s2mf301.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/mfd_sm5714.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/muic_platform.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/muic_s2mf301.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/muic_sm5714.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/mx_client_test.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/nanohub.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/nfc_sec.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/novatek_ts_nt36523.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/pablo-hws.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/pablo-icpu.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/pablo-libs.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/pablo-self-tests.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/pablo-smc.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/pdic_notifier_module.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/pdic_s2mf301.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/pdic_sm5714.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/phy-exynos-mipi-dsim.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/phy-exynos-mipi.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/phy-exynos-usbdrd-super.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/pinctrl-samsung-core.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/pl330.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/plugin_dbg.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/pmic_class.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/pwm-samsung.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s2m_pdic_notifier_module.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s2mf301_charger.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s2mf301_fuelgauge.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s2mf301_pmeter.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s2mpa05_mfd.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s2mpa05_regulator_8535.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s2mpu15_adc_8535.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s2mpu15_key_8535.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s2mpu15_mfd.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s2mpu15_pinctrl_8535.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s2mpu15_regulator_8535.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s2mpu15_rtc_8535.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/s3c2410_wdt.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/samsung-dma.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/samsung-iommu-group.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/samsung-secure-iova.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/samsung_dma_heap.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/samsung_iommu.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sb-core.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sb_wireless.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/scaler.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/scsc_bt.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/scsc_log_collection.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/scsc_logring.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/scsc_mmap.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/scsc_mx.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/scsc_mx250_fm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/scsc_platform_mif.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/scsc_wifilogger.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/scsc_wlan.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/scsi_srpmb.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec-battery.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec-direct-charger.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_argos.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_audio_debug.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_audio_sysfs.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_bootstat.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_class.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_cmd.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_common_fn.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_crash_key_user.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_base_early.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_dprm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_dprt.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_dtask.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_extra_info.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_hardlockup_info.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_hw_param.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_mode.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_reset_reason.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_sched_info.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_sched_report.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_softdog.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_stacktrace.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_test.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_debug_wdd_info.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_hard_reset_hook.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_key_notifier.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_panel_notifier_v2.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_pd.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_pm_debug.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_reboot.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_thermistor.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_tsp_log.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sec_vibrator.ko', '5.15.211-android13-8 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/secmem.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sensor_core.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/shm_ipc.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/shub.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sm5451-charger.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sm5714-charger.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sm5714_fuelgauge.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/smfc.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/smsc.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/smsc75xx.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/smsc95xx.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/snd-soc-rt5691.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/snd-soc-s3c-dma.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/snd-soc-samsung-abox-gic.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/snd-soc-samsung-abox-sync.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/snd-soc-samsung-abox.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/snd-soc-sma-amp.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/snd-soc-sma1305.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/softdog.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/spi-s3c64xx.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/spidev.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/ssg.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/switch_class.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sysevent.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/sysevent_notif.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/top_s2mf301.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/tuihw-inf.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/tuihw.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/tzdev.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/ufs-exynos-core.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/usb_f_conn_gadget.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/usb_f_dm.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/usb_f_dm1.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/usb_f_ss_mon_gadget.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/usb_notifier.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/usb_notify_layer.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/usb_typec_manager.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/usblp.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/usbserial.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/usdm-panel-tft-common.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/vbus_notifier.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/vibrator_vib_info.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/votf.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/vra.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/xhci-exynos.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/xperf.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/zram.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True), ('vendor_ramdisk/1/lib/modules/zsmalloc.ko', '5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64', True)]
+        counts=collections.Counter(v.split(' ',1)[1] if ' ' in v else v for _,v,_ in rows)
+        (out/'boot-review/vermagic-summary.json').write_text(json.dumps({'r20_static_import_pass':sum(x[2] for x in rows),'module_count':len(rows),'suffix_counts':dict(counts),'modversions_enabled':'CONFIG_MODVERSIONS=y' in config.splitlines(),'runtime_verified':False,'no_force_load':True},indent=2))
+        PY_MAGIC
+    - name: Apply AI changes to extracted staging tree and quarantine selected apps
+      id: ai
+      if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r22-report"; work="$RUNNER_TEMP/r22-work"; cd "$work"
+        mkdir -p "$out/system-delta/system/system/etc" "$out/ai-review"
+        cat > ai-plan.json <<'PLAN'
+        {
+          "candidates": [
+            {
+              "path": "system/system/app/VisionModel-Stub/VisionModel-Stub.apk",
+              "package": "com.samsung.android.vision.model",
+              "bytes": 47325,
+              "sha256": "3a52f853066c6590a13c4c507aebaa5292fcca05755dd42ac232d5dd8e3e53f1",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": false,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml"
+              ],
+              "exact_match": true,
+              "eligible_for_isolated_test": true,
+              "permanent_removal_approved": false
+            },
+            {
+              "path": "system/system/app/SketchBook/SketchBook.apk",
+              "package": "com.samsung.android.app.sketchbook",
+              "bytes": 72036114,
+              "sha256": "6e516bdd3dadc55e07c97f6fe3f8d9a457e0428ca5554f2620970b1ea6f4263b",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": false,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/samsungsmartsuggestions.xml",
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml"
+              ],
+              "exact_match": true,
+              "eligible_for_isolated_test": true,
+              "permanent_removal_approved": false
+            },
+            {
+              "path": "system/system/priv-app/OfflineLanguageModel_stub/OfflineLanguageModel_stub.apk",
+              "package": "com.samsung.android.offline.languagemodel",
+              "bytes": 4752935,
+              "sha256": "8e066fd05809053a6d7c622b01ffef62de2a2468be006b153e63e2e218392bac",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/samsungsmartsuggestions.xml",
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "system/system/etc/permissions/platform.xml",
+                "system/system/etc/permissions/signature-permissions-com.samsung.android.offline.languagemodel.xml",
+                "system/system/etc/permissions/signature-permissions-downloadable.xml"
+              ],
+              "exact_match": true,
+              "eligible_for_isolated_test": true,
+              "permanent_removal_approved": false
+            },
+            {
+              "path": "system/system/priv-app/SamsungSmartSuggestions/SamsungSmartSuggestions.apk",
+              "package": "com.samsung.android.smartsuggestions",
+              "bytes": 316317639,
+              "sha256": "92bb903e6f7074f44b29f5bde8c4617d5da099e8acbe6944498ccec8e484dd62",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/samsungsmartsuggestions.xml",
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "system/system/etc/sysconfig/safe-mode-allow-list.xml",
+                "system/system/etc/permissions/privapp-permissions-com.samsung.android.smartsuggestions.xml",
+                "system/system/etc/permissions/platform.xml",
+                "system/system/etc/permissions/signature-permissions-downloadable.xml",
+                "system/system/etc/default-permissions/default-permissions-com.samsung.android.smartsuggestions.xml"
+              ],
+              "exact_match": true,
+              "eligible_for_isolated_test": true,
+              "permanent_removal_approved": false
+            },
+            {
+              "path": "system/system/priv-app/MediaSearch/MediaSearch.apk",
+              "package": "com.samsung.mediasearch",
+              "bytes": 216766462,
+              "sha256": "2074d626111b6ef82b5c4d87cb903c0253867ed893ca0e50364dfff104355366",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/samsungsmartsuggestions.xml",
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "system/system/etc/sysconfig/safe-mode-allow-list.xml",
+                "system/system/etc/permissions/privapp-permissions-com.samsung.mediasearch.xml",
+                "system/system/etc/default-permissions/default-permissions-com.samsung.mediasearch.xml"
+              ],
+              "exact_match": true,
+              "eligible_for_isolated_test": true,
+              "permanent_removal_approved": false
+            },
+            {
+              "path": "system/system/priv-app/VideoScan/VideoScan.apk",
+              "package": "com.samsung.videoscan",
+              "bytes": 5757433,
+              "sha256": "540ed8de8c18936096ee39b774bb08a9dfc22304f3ff1d37c666f2f8a3704b8f",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "system/system/etc/permissions/privapp-permissions-com.samsung.videoscan.xml",
+                "system/system/etc/default-permissions/default-permissions-com.samsung.videoscan.xml"
+              ],
+              "exact_match": true,
+              "eligible_for_isolated_test": true,
+              "permanent_removal_approved": false
+            },
+            {
+              "path": "system/system/priv-app/SamsungAiCore/SamsungAiCore.apk",
+              "package": "com.samsung.android.aicore",
+              "bytes": 5968736,
+              "sha256": "c563a9dce596f97a248b333832d487136421ace1f14290b9c7f5af4576dab89e",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/samsungsmartsuggestions.xml",
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "system/system/etc/permissions/signature-permissions-downloadable.xml",
+                "system/system/etc/permissions/privapp-permissions-com.samsung.android.aicore.xml"
+              ],
+              "exact_match": true,
+              "eligible_for_isolated_test": true,
+              "permanent_removal_approved": false
+            },
+            {
+              "path": "system/system/priv-app/LiveEffectService/LiveEffectService.apk",
+              "package": "com.samsung.android.liveeffectservice",
+              "bytes": 51803714,
+              "sha256": "c120416c01eed8711d14c05f3bab64821946b80fbabbc478f675900354225d5a",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "system/system/etc/permissions/privapp-permissions-com.samsung.android.liveeffectservice.xml"
+              ],
+              "exact_match": true,
+              "eligible_for_isolated_test": true,
+              "permanent_removal_approved": false
+            },
+            {
+              "path": "system/system/priv-app/Moments/Moments.apk",
+              "package": "com.samsung.android.app.moments",
+              "bytes": 18832756,
+              "sha256": "3755b71daa141ac3b4849be9c34134e872c96462402ef2cce32c10a606c63d78",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/samsungsmartsuggestions.xml",
+                "system/system/etc/sysconfig/moments.xml",
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "system/system/etc/permissions/privapp-permissions-com.samsung.android.app.moments.xml",
+                "system/system/etc/default-permissions/default-permissions-com.samsung.android.app.moments.xml"
+              ],
+              "exact_match": true,
+              "eligible_for_isolated_test": true,
+              "permanent_removal_approved": false
+            },
+            {
+              "path": "product/priv-app/AiWallpaper/AiWallpaper.apk",
+              "package": "com.google.android.apps.aiwallpapers",
+              "bytes": 23511449,
+              "sha256": "b8b52c961da6d1a437d72803fb74031f98f43eb20f55d1859e61bfd1268e8a61",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "product/etc/permissions/privapp-permissions-google-product.xml"
+              ],
+              "exact_match": true,
+              "eligible_for_isolated_test": true,
+              "permanent_removal_approved": false
+            }
+          ],
+          "defer": [
+            {
+              "path": "system/system/app/VisualCloudCore/VisualCloudCore.apk",
+              "package": "com.samsung.android.visual.cloudcore",
+              "bytes": 3914298,
+              "sha256": "6796450badf0a8283516cccb98fe1e26155bb44075172a26838b438efc2330f9",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": false,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "system/system/etc/permissions/signature-permissions-com.samsung.android.visual.cloudcore.xml",
+                "system/system/etc/permissions/signature-permissions-downloadable.xml"
+              ]
+            },
+            {
+              "path": "system/system/priv-app/PhotoEditor_AIFull/PhotoEditor_AIFull.apk",
+              "package": "com.sec.android.mimage.photoretouching",
+              "bytes": 123835192,
+              "sha256": "08e025105092d8dccdaf1977b410629c92b5d3eb3509cd69cc21b47c92977fe8",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": true,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/package-shareduid-allowlist.xml",
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "system/system/etc/permissions/signature-permissions-com.sec.android.app.sbrowser.beta.xml",
+                "system/system/etc/permissions/privapp-permissions-com.sec.android.mimage.photoretouching.xml",
+                "system/system/etc/permissions/signature-permissions-com.sec.android.app.sbrowser.xml",
+                "system/system/etc/permissions/signature-permissions-downloadable.xml"
+              ]
+            },
+            {
+              "path": "system/system/priv-app/SecSettingsIntelligence/SecSettingsIntelligence.apk",
+              "package": "com.android.settings.intelligence",
+              "bytes": 18595194,
+              "sha256": "acc13bc34348b7fff1a02c198f9f69d55bfad62a9040645d43d42dc68bc269d6",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/samsungsmartsuggestions.xml",
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "system/system/etc/sysconfig/safe-mode-allow-list.xml",
+                "system/system/etc/permissions/privapp-permissions-com.android.settings.intelligence.xml"
+              ]
+            },
+            {
+              "path": "system/system/priv-app/PhotoRemasterService/PhotoRemasterService.apk",
+              "package": "com.samsung.android.photoremasterservice",
+              "bytes": 81623009,
+              "sha256": "25a9635bf32c23d5ee9092fd9ac3c7571e0eea41cf39b4132da19329ccd68d33",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": true,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "system/system/etc/permissions/privapp-permissions-com.samsung.android.photoremasterservice.xml"
+              ]
+            },
+            {
+              "path": "system/system/priv-app/BixbyInterpreter/BixbyInterpreter.apk",
+              "package": "com.samsung.android.app.interpreter",
+              "bytes": 26838464,
+              "sha256": "d9a5dee57be828b76963060b7f58bfc17ac593eabd678766bf9dc764c1a76431",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "system/system/etc/permissions/platform.xml",
+                "system/system/etc/permissions/signature-permissions-com.samsung.android.app.interpreter.xml",
+                "system/system/etc/permissions/privapp-permissions-com.samsung.android.app.interpreter.xml"
+              ]
+            },
+            {
+              "path": "product/priv-app/AICore/AICore.apk",
+              "package": "com.google.android.aicore",
+              "bytes": 21019,
+              "sha256": "3b7970f615c6d6d75a2ceb86b4242a23d02afbbe263aeeb30b7f3b1c1fd75d3c",
+              "badging_rc": 0,
+              "manifest_rc": 0,
+              "shared_uid_mentioned": false,
+              "privileged_path": true,
+              "action": "review only; do not delete automatically",
+              "xml_package_references": [
+                "system/system/etc/sysconfig/allowed-system-preload-apps.xml",
+                "product/etc/sysconfig/google.xml",
+                "product/etc/permissions/privapp-permissions-google-product.xml"
+              ]
+            }
+          ],
+          "framework_sha256": "affea16489dbc35afa47bfe817bb5c7379c4edffb8b5175cd19d2bb56bb0fa7b",
+          "source_super_sha256": "bb1969354189bc1e6a8dc39b82863208636a835120ed4835e2e8dec689f6632d",
+          "ssrm": {
+            "siop_default": {
+              "expected_m14_sha256": "733933fb8dfaabdfaa1f4c6b29f00452cb8d743a0497b7413a97828c64a1f432",
+              "asset_present": true,
+              "m14_exact": false,
+              "decryptions": {
+                "siop_m14x_s5e8535": {
+                  "xml_valid": false
+                },
+                "siop_a16x_s5e8535": {
+                  "xml_valid": true,
+                  "sha256": "8e30ff47bec85ea6526b839df5057ee3ea0769a017ef9a9e3573dea16bf23503",
+                  "same_as_m14": false
+                }
+              },
+              "raw_m14_resources": []
+            },
+            "siop_model": {
+              "expected_m14_sha256": "597e550157644f0a15cef77419bed8506c5ca9471485e85e2538e493cdf72030",
+              "asset_present": true,
+              "m14_exact": false,
+              "decryptions": {
+                "siop_m14x_s5e8535": {
+                  "xml_valid": false
+                },
+                "siop_a16x_s5e8535": {
+                  "xml_valid": true,
+                  "sha256": "80f889fef34e1b268413c245d1c039ca035e0ecbda4170b8ea1d1ebe0f77ef7b",
+                  "same_as_m14": false
+                }
+              },
+              "raw_m14_resources": []
+            },
+            "ssrm_default": {
+              "expected_m14_sha256": "6784ecc18f0326c0599b9278fbd2865c56e3c4d58f2e6ca1f5250280ef78cb96",
+              "asset_present": true,
+              "m14_exact": false,
+              "decryptions": {
+                "siop_m14x_s5e8535": {
+                  "xml_valid": false
+                },
+                "siop_a16x_s5e8535": {
+                  "xml_valid": true,
+                  "sha256": "6784ecc18f0326c0599b9278fbd2865c56e3c4d58f2e6ca1f5250280ef78cb96",
+                  "same_as_m14": true
+                }
+              },
+              "raw_m14_resources": []
+            }
+          },
+          "kernel": {
+            "module_count": 297,
+            "static_crc_match": 296,
+            "incompatible_or_unverified": 1,
+            "runtime_abi_verified": false,
+            "notes": "CRC match alone does not establish KMI, module dependency availability, signature trust, CFI, DTB or boot compatibility. R1 artifact has no replacement .ko files.",
+            "unresolved_modules": [
+              {
+                "path": "vendor_ramdisk/1/lib/modules/dc_vibrator.ko",
+                "sha256": "e2559fc7cb8377bdb8bea4724b2db4a5d48178658474774936938108556aca11",
+                "vermagic": "5.15.180-android13-3-31192385 SMP preempt mod_unload modversions aarch64",
+                "signer": "",
+                "sig_key": "",
+                "depends": "sec_vibrator",
+                "required_crc_count": 19,
+                "modprobe_rc": 0,
+                "modprobe_error": "",
+                "missing": [],
+                "crc_mismatch": [
+                  {
+                    "symbol": "sec_vibrator_unregister",
+                    "stock": "0x5abf5a81",
+                    "hunter": "0x5d5732d"
+                  },
+                  {
+                    "symbol": "sec_vibrator_register",
+                    "stock": "0xaa128960",
+                    "hunter": "0xa2c9b8ac"
+                  }
+                ],
+                "conflicting_exports": [],
+                "matching_export_providers": {
+                  "vmlinux": 17
+                },
+                "static_crc_match": false
+              }
+            ],
+            "vendor_boot_report": {
+              "header_version": 4,
+              "sha256": "af4821bccb312c0a7b2e628ddea807d2150e9dc5ee3de219a03c075b93ff12d2",
+              "fragments": [
+                {
+                  "fragment": 0,
+                  "files": 2
+                },
+                {
+                  "fragment": 1,
+                  "error": "invalid literal for int() with base 16: b'\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'"
+                }
+              ]
+            }
+          },
+          "exact_matches": 10,
+          "candidate_bytes": 715794563,
+          "flag_patches": [
+            {
+              "path": "system/system/etc/floating_feature.xml",
+              "original_sha256": "c1efb8b12b7b2e1c1a6e8b352d63b1dfd164a84c8890b243d5218b3118e9d3b7",
+              "flags": [
+                "SEC_FLOATING_FEATURE_COMMON_SUPPORT_AI_AGENT",
+                "SEC_FLOATING_FEATURE_COMMON_SUPPORT_NATIVE_AI",
+                "SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_PERSONALIZED_DATA_CORE",
+                "SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_SMART_SUGGESTIONS_WIDGET",
+                "SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_STACK_WIDGET_AUTO_ROTATION",
+                "SEC_FLOATING_FEATURE_GENAI_SUPPORT_OBJECT_ERASER",
+                "SEC_FLOATING_FEATURE_GENAI_SUPPORT_OFFLINE_LANGUAGEMODEL",
+                "SEC_FLOATING_FEATURE_GENAI_SUPPORT_REFLECTION_ERASER",
+                "SEC_FLOATING_FEATURE_GENAI_SUPPORT_SHADOW_ERASER",
+                "SEC_FLOATING_FEATURE_GENAI_SUPPORT_SMART_LASSO",
+                "SEC_FLOATING_FEATURE_GENAI_SUPPORT_SPOT_FIXER",
+                "SEC_FLOATING_FEATURE_GENAI_SUPPORT_STYLE_TRANSFER",
+                "SEC_FLOATING_FEATURE_MSCH_SUPPORT_NLSEARCH",
+                "SEC_FLOATING_FEATURE_SAIV_SUPPORT_3DPHOTO"
+              ],
+              "patch": "system__system__etc__floating_feature.xml.patch"
+            }
+          ],
+          "photo_editor_preserved": true,
+          "runtime_verified": false,
+          "apks_removed": false,
+          "rom_created": false
+        }
+        PLAN
+        cat > ai-flags.patch <<'PATCH'
+        --- a/system/system/etc/floating_feature.xml
+        +++ b/system/system/etc/floating_feature.xml
+        @@ -46,7 +46,7 @@
+           <SEC_FLOATING_FEATURE_COMMON_CONFIG_ONEHAND_MODE_POLICY>Enabled;GestureType</SEC_FLOATING_FEATURE_COMMON_CONFIG_ONEHAND_MODE_POLICY>
+           <SEC_FLOATING_FEATURE_COMMON_CONFIG_SEP_CATEGORY>sep_basic</SEC_FLOATING_FEATURE_COMMON_CONFIG_SEP_CATEGORY>
+           <SEC_FLOATING_FEATURE_COMMON_CONFIG_SPEN_SENSITIVITY_ADJUSTMENT>0</SEC_FLOATING_FEATURE_COMMON_CONFIG_SPEN_SENSITIVITY_ADJUSTMENT>
+        -  <SEC_FLOATING_FEATURE_COMMON_SUPPORT_AI_AGENT>TRUE</SEC_FLOATING_FEATURE_COMMON_SUPPORT_AI_AGENT>
+        +  <SEC_FLOATING_FEATURE_COMMON_SUPPORT_AI_AGENT>FALSE</SEC_FLOATING_FEATURE_COMMON_SUPPORT_AI_AGENT>
+           <SEC_FLOATING_FEATURE_COMMON_SUPPORT_DESKTOP_WINDOWING>TRUE</SEC_FLOATING_FEATURE_COMMON_SUPPORT_DESKTOP_WINDOWING>
+           <SEC_FLOATING_FEATURE_COMMON_SUPPORT_ELASTIC_PLUGIN>TRUE</SEC_FLOATING_FEATURE_COMMON_SUPPORT_ELASTIC_PLUGIN>
+           <SEC_FLOATING_FEATURE_COMMON_SUPPORT_FLASH_NOTIFICATION>TRUE</SEC_FLOATING_FEATURE_COMMON_SUPPORT_FLASH_NOTIFICATION>
+        @@ -89,9 +89,9 @@
+           <SEC_FLOATING_FEATURE_FRAMEWORK_CONFIG_NFC_LED_COVER_LEVEL>-1</SEC_FLOATING_FEATURE_FRAMEWORK_CONFIG_NFC_LED_COVER_LEVEL>
+           <SEC_FLOATING_FEATURE_FRAMEWORK_CONFIG_SPEN_VERSION>0</SEC_FLOATING_FEATURE_FRAMEWORK_CONFIG_SPEN_VERSION>
+           <SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_CUSTOM_STARTING_WINDOW>TRUE</SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_CUSTOM_STARTING_WINDOW>
+        -  <SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_PERSONALIZED_DATA_CORE>TRUE</SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_PERSONALIZED_DATA_CORE>
+        +  <SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_PERSONALIZED_DATA_CORE>FALSE</SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_PERSONALIZED_DATA_CORE>
+           <SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_SCREEN_RECORDER>TRUE</SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_SCREEN_RECORDER>
+        -  <SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_STACK_WIDGET_AUTO_ROTATION>TRUE</SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_STACK_WIDGET_AUTO_ROTATION>
+        +  <SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_STACK_WIDGET_AUTO_ROTATION>FALSE</SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_STACK_WIDGET_AUTO_ROTATION>
+           <SEC_FLOATING_FEATURE_GALLERY_CONFIG_AI_EXPANSION>AI_Timelapse</SEC_FLOATING_FEATURE_GALLERY_CONFIG_AI_EXPANSION>
+           <SEC_FLOATING_FEATURE_GALLERY_CONFIG_FACE_CLUSTER_VERSION>SR_V7</SEC_FLOATING_FEATURE_GALLERY_CONFIG_FACE_CLUSTER_VERSION>
+           <SEC_FLOATING_FEATURE_GALLERY_CONFIG_IMAGE_TAGGER_UPDATE>None</SEC_FLOATING_FEATURE_GALLERY_CONFIG_IMAGE_TAGGER_UPDATE>
+        @@ -103,12 +103,12 @@
+           <SEC_FLOATING_FEATURE_GALLERY_SUPPORT_SPC_LOCATION_POI>TRUE</SEC_FLOATING_FEATURE_GALLERY_SUPPORT_SPC_LOCATION_POI>
+           <SEC_FLOATING_FEATURE_GALLERY_SUPPORT_STORYEDITOR>0</SEC_FLOATING_FEATURE_GALLERY_SUPPORT_STORYEDITOR>
+           <SEC_FLOATING_FEATURE_GENAI_SUPPORT_C2PA>TRUE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_C2PA>
+        -  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_OBJECT_ERASER>TRUE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_OBJECT_ERASER>
+        -  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_REFLECTION_ERASER>TRUE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_REFLECTION_ERASER>
+        -  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_SHADOW_ERASER>TRUE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_SHADOW_ERASER>
+        -  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_SMART_LASSO>TRUE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_SMART_LASSO>
+        -  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_SPOT_FIXER>TRUE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_SPOT_FIXER>
+        -  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_STYLE_TRANSFER>TRUE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_STYLE_TRANSFER>
+        +  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_OBJECT_ERASER>FALSE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_OBJECT_ERASER>
+        +  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_REFLECTION_ERASER>FALSE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_REFLECTION_ERASER>
+        +  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_SHADOW_ERASER>FALSE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_SHADOW_ERASER>
+        +  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_SMART_LASSO>FALSE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_SMART_LASSO>
+        +  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_SPOT_FIXER>FALSE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_SPOT_FIXER>
+        +  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_STYLE_TRANSFER>FALSE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_STYLE_TRANSFER>
+           <SEC_FLOATING_FEATURE_GENAI_SUPPORT_TIME_WEATHER_WALLPAPER>None</SEC_FLOATING_FEATURE_GENAI_SUPPORT_TIME_WEATHER_WALLPAPER>
+           <SEC_FLOATING_FEATURE_GPS_CONFIG_FOLD_CALIBRATED>0</SEC_FLOATING_FEATURE_GPS_CONFIG_FOLD_CALIBRATED>
+           <SEC_FLOATING_FEATURE_GPS_CONFIG_SUPL_VENDOR>0</SEC_FLOATING_FEATURE_GPS_CONFIG_SUPL_VENDOR>
+        @@ -154,14 +154,14 @@
+           <SEC_FLOATING_FEATURE_MMFW_SUPPORT_AC4_CODEC>TRUE</SEC_FLOATING_FEATURE_MMFW_SUPPORT_AC4_CODEC>
+           <SEC_FLOATING_FEATURE_MMFW_SUPPORT_DOLBY_AUDIO>TRUE</SEC_FLOATING_FEATURE_MMFW_SUPPORT_DOLBY_AUDIO>
+           <SEC_FLOATING_FEATURE_MMFW_SUPPORT_MUSIC_ALBUMART_3DAUDIO>TRUE</SEC_FLOATING_FEATURE_MMFW_SUPPORT_MUSIC_ALBUMART_3DAUDIO>
+        -  <SEC_FLOATING_FEATURE_MSCH_SUPPORT_NLSEARCH>TRUE</SEC_FLOATING_FEATURE_MSCH_SUPPORT_NLSEARCH>
+        +  <SEC_FLOATING_FEATURE_MSCH_SUPPORT_NLSEARCH>FALSE</SEC_FLOATING_FEATURE_MSCH_SUPPORT_NLSEARCH>
+           <SEC_FLOATING_FEATURE_QUICKCONNECT_CONFIG_PACKAGE_NAME>com.samsung.android.oneconnect</SEC_FLOATING_FEATURE_QUICKCONNECT_CONFIG_PACKAGE_NAME>
+           <SEC_FLOATING_FEATURE_QUICKCONNECT_SUPPORT_D2D>TRUE</SEC_FLOATING_FEATURE_QUICKCONNECT_SUPPORT_D2D>
+           <SEC_FLOATING_FEATURE_RIL_CONFIG_DM_OPERATOR>0</SEC_FLOATING_FEATURE_RIL_CONFIG_DM_OPERATOR>
+           <SEC_FLOATING_FEATURE_SAIV_CONFIG_AI_REVITAL_VERSION>1.9,4</SEC_FLOATING_FEATURE_SAIV_CONFIG_AI_REVITAL_VERSION>
+           <SEC_FLOATING_FEATURE_SAIV_CONFIG_ARDOODLE_LIB>PET_DETECTION,IMG_PICKING</SEC_FLOATING_FEATURE_SAIV_CONFIG_ARDOODLE_LIB>
+           <SEC_FLOATING_FEATURE_SAIV_CONFIG_MIDAS>UPSCALE,UPSCALE_ULTRA,UPSCALE_CAMERA_ZOOM,LOWLIGHT,HDR,DEBLUR,MULTI_FRAME_DEBLUR,MOIRE,DENOISE,SHADOW,REFLECTION,UWDC,FLARE,FACERESTORATION</SEC_FLOATING_FEATURE_SAIV_CONFIG_MIDAS>
+        -  <SEC_FLOATING_FEATURE_SAIV_SUPPORT_3DPHOTO>TRUE</SEC_FLOATING_FEATURE_SAIV_SUPPORT_3DPHOTO>
+        +  <SEC_FLOATING_FEATURE_SAIV_SUPPORT_3DPHOTO>FALSE</SEC_FLOATING_FEATURE_SAIV_SUPPORT_3DPHOTO>
+           <SEC_FLOATING_FEATURE_SECURITY_CONFIG_DEVICEMONITOR_PACKAGE_NAME>com.samsung.android.sm.devicesecurity</SEC_FLOATING_FEATURE_SECURITY_CONFIG_DEVICEMONITOR_PACKAGE_NAME>
+           <SEC_FLOATING_FEATURE_SETTINGS_CONFIG_BRAND_NAME>Galaxy M14 5G</SEC_FLOATING_FEATURE_SETTINGS_CONFIG_BRAND_NAME>
+           <SEC_FLOATING_FEATURE_SETTINGS_CONFIG_DEFAULT_FONT_SIZE>2</SEC_FLOATING_FEATURE_SETTINGS_CONFIG_DEFAULT_FONT_SIZE>
+        @@ -242,11 +242,11 @@
+           <SEC_FLOATING_FEATURE_CAMERA_SUPPORT_QRCODE>TRUE</SEC_FLOATING_FEATURE_CAMERA_SUPPORT_QRCODE>
+           <SEC_FLOATING_FEATURE_CAMERA_SUPPORT_TORCH_BRIGHTNESS_LEVEL>TRUE</SEC_FLOATING_FEATURE_CAMERA_SUPPORT_TORCH_BRIGHTNESS_LEVEL>
+           <SEC_FLOATING_FEATURE_MMFW_SUPPORT_AI_UPSCALER>TRUE</SEC_FLOATING_FEATURE_MMFW_SUPPORT_AI_UPSCALER>
+        -  <SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_SMART_SUGGESTIONS_WIDGET>TRUE</SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_SMART_SUGGESTIONS_WIDGET>
+        +  <SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_SMART_SUGGESTIONS_WIDGET>FALSE</SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_SMART_SUGGESTIONS_WIDGET>
+           <SEC_FLOATING_FEATURE_SUPPORT_COLOR_LENS>TRUE</SEC_FLOATING_FEATURE_SUPPORT_COLOR_LENS>
+           <SEC_FLOATING_FEATURE_AUDIO_CONFIG_MULTISOURCE_SEPARATOR>{FastScanning_6, SourceSeparator_4, Version_1.3.0}</SEC_FLOATING_FEATURE_AUDIO_CONFIG_MULTISOURCE_SEPARATOR>
+        -  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_OFFLINE_LANGUAGEMODEL>TRUE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_OFFLINE_LANGUAGEMODEL>
+        -  <SEC_FLOATING_FEATURE_COMMON_SUPPORT_NATIVE_AI>TRUE</SEC_FLOATING_FEATURE_COMMON_SUPPORT_NATIVE_AI>
+        +  <SEC_FLOATING_FEATURE_GENAI_SUPPORT_OFFLINE_LANGUAGEMODEL>FALSE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_OFFLINE_LANGUAGEMODEL>
+        +  <SEC_FLOATING_FEATURE_COMMON_SUPPORT_NATIVE_AI>FALSE</SEC_FLOATING_FEATURE_COMMON_SUPPORT_NATIVE_AI>
+           <SEC_FLOATING_FEATURE_GENAI_CONFIG_LLM_VERSION>0.70</SEC_FLOATING_FEATURE_GENAI_CONFIG_LLM_VERSION>
+           <SEC_FLOATING_FEATURE_GENAI_CONFIG_FOUNDATION_MODEL>3B</SEC_FLOATING_FEATURE_GENAI_CONFIG_FOUNDATION_MODEL>
+           <SEC_FLOATING_FEATURE_GENAI_SUPPORT_IMAGE_CLIPPER>TRUE</SEC_FLOATING_FEATURE_GENAI_SUPPORT_IMAGE_CLIPPER>
+        PATCH
+        python3 - "$out" <<'PY_AI_STAGE'
+        import pathlib,sys,json,hashlib,subprocess,xml.etree.ElementTree as E,shutil
+        p=pathlib.Path;out=p(sys.argv[1]);port=p('port');plan=json.loads(p('ai-plan.json').read_text());sha=lambda f:hashlib.file_digest(f.open('rb'),'sha256').hexdigest()
+        change=plan['flag_patches'][0];f=port/change['path'];assert sha(f)==change['original_sha256'];before=E.parse(f).getroot();raw=f.read_bytes()
+        # Work on a separate copy; only the 14 exact feature flags from R20 may change.
+        dest=out/'system-delta'/change['path'];dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(f,dest)
+        subprocess.run(['patch','--batch','--forward','--fuzz=0','-p1','-i',str(p('ai-flags.patch').resolve())],cwd=out/'system-delta',check=True)
+        after=E.parse(dest).getroot();a=list(before.iter());b=list(after.iter());assert len(a)==len(b);changed=[]
+        for x,y in zip(a,b):
+         assert x.tag==y.tag and x.attrib==y.attrib and x.tail==y.tail
+         if x.text!=y.text:
+          assert x.tag in change['flags'] and x.text.strip().lower()=='true' and y.text.strip().lower()=='false';changed.append(x.tag)
+        assert set(changed)==set(change['flags']) and sha(f)==change['original_sha256']
+        # Explicitly stage the selected removals in the extracted working tree (not a flashed filesystem).
+        # Quarantine retains original content for rollback; report is a deletion manifest, not a modified filesystem image.
+        rows=[];q=p('ai-quarantine');q.mkdir(exist_ok=True)
+        for r in plan['candidates']:
+         src=port/r['path'];assert src.is_file() and not src.is_symlink() and sha(src)==r['sha256'] and r['eligible_for_isolated_test'];target=q/r['path'];target.parent.mkdir(parents=True,exist_ok=True);src.rename(target);assert not src.exists() and sha(target)==r['sha256'];rows.append({'path':r['path'],'sha256':r['sha256'],'bytes':r['bytes'],'package':r['package'],'xml_references':r['xml_package_references'],'operation':'quarantined in extracted working tree; not a flashed image'})
+        assert all(not (port/r['path']).exists() and sha(q/r['path'])==r['sha256'] for r in rows)
+        shutil.copyfile(dest,f);assert sha(f)==sha(dest)
+        (out/'ai-review/removal-manifest.json').write_text(json.dumps(rows,indent=2));(out/'ai-review/status.json').write_text(json.dumps({'flags_applied_to_extracted_tree':changed,'xml_delta_sha256':sha(dest),'quarantined_bytes':sum(r['bytes'] for r in rows),'quarantined_count':len(rows),'originals_retained_in_quarantine':True,'system_image_rebuilt':False,'runtime_verified':False},indent=2))
+        PY_AI_STAGE
+    - name: Stage display APK and overlay placement
+      id: display
+      if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r22-report"; work="$RUNNER_TEMP/r22-work"; cd "$work"
+        sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"; bt="$sdk/build-tools/36.0.0"
+        if [[ ! -x "$bt/aapt2" ]]; then "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'build-tools;36.0.0'; fi
+        mkdir -p r21-overlay/res/values r21-overlay/res/xml "$out/display-review" "$out/system-delta/product/overlay"
+        cat > r21-overlay/AndroidManifest.xml <<'XML'
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.lunaos.m14.display.candidate"><uses-sdk android:minSdkVersion="35" android:targetSdkVersion="36"/><overlay android:targetPackage="android" android:resourcesMap="@xml/overlays" android:isStatic="true" android:priority="9999"/><application android:hasCode="false"/></manifest>
+
+
+        XML
+        cat > r21-overlay/res/values/display.xml <<'XML'
+        <resources>
+          <integer-array name="config_HysteresisBrightInputLux">
+            <item>0</item>
+            <item>8</item>
+            <item>15</item>
+            <item>30</item>
+            <item>50</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>300</item>
+            <item>500</item>
+            <item>700</item>
+            <item>1000</item>
+            <item>2000</item>
+            <item>3000</item>
+            <item>4000</item>
+          </integer-array>
+          <integer-array name="config_HysteresisBrightOutputLux">
+            <item>8</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>300</item>
+            <item>300</item>
+            <item>500</item>
+            <item>700</item>
+            <item>1000</item>
+            <item>2000</item>
+            <item>2000</item>
+            <item>2000</item>
+            <item>3000</item>
+            <item>4000</item>
+            <item>4000</item>
+          </integer-array>
+          <integer-array name="config_HysteresisDarkInputLux">
+            <item>0</item>
+            <item>8</item>
+            <item>15</item>
+            <item>30</item>
+            <item>50</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>300</item>
+            <item>500</item>
+            <item>700</item>
+            <item>1000</item>
+            <item>2000</item>
+            <item>3000</item>
+            <item>4000</item>
+          </integer-array>
+          <integer-array name="config_HysteresisDarkOutputLux">
+            <item>0</item>
+            <item>0</item>
+            <item>0</item>
+            <item>8</item>
+            <item>8</item>
+            <item>30</item>
+            <item>30</item>
+            <item>50</item>
+            <item>50</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>500</item>
+            <item>2000</item>
+            <item>3000</item>
+          </integer-array>
+          <integer-array name="config_autoBrightnessLcdBacklightValues">
+            <item>7</item>
+            <item>34</item>
+            <item>50</item>
+            <item>70</item>
+            <item>73</item>
+            <item>75</item>
+            <item>78</item>
+            <item>81</item>
+            <item>85</item>
+            <item>95</item>
+            <item>108</item>
+            <item>129</item>
+            <item>194</item>
+            <item>255</item>
+            <item>306</item>
+          </integer-array>
+          <integer-array name="config_autoBrightnessLevels">
+            <item>8</item>
+            <item>15</item>
+            <item>30</item>
+            <item>50</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>300</item>
+            <item>500</item>
+            <item>700</item>
+            <item>1000</item>
+            <item>2000</item>
+            <item>3000</item>
+            <item>4000</item>
+          </integer-array>
+          <integer name="config_autoBrightnessHbmAmbientLux">3000</integer>
+          <integer name="config_screenBrightnessDim">7</integer>
+          <integer name="config_screenBrightnessExtendedMaximum">306</integer>
+          <integer name="config_screenBrightnessSettingDefault">128</integer>
+          <integer name="config_screenBrightnessSettingMaximum">255</integer>
+          <integer name="config_screenBrightnessSettingMinimum">1</integer>
+          <bool name="config_allowAutoBrightnessWhileDozing">false</bool>
+          <bool name="config_skipScreenOnBrightnessRamp">true</bool>
+        </resources>
+        XML
+        cat > r21-overlay/res/xml/overlays.xml <<'XML'
+        <overlay>
+          <item target="array/config_HysteresisBrightInputLux" value="@array/config_HysteresisBrightInputLux" />
+          <item target="array/config_HysteresisBrightOutputLux" value="@array/config_HysteresisBrightOutputLux" />
+          <item target="array/config_HysteresisDarkInputLux" value="@array/config_HysteresisDarkInputLux" />
+          <item target="array/config_HysteresisDarkOutputLux" value="@array/config_HysteresisDarkOutputLux" />
+          <item target="array/config_autoBrightnessLcdBacklightValues" value="@array/config_autoBrightnessLcdBacklightValues" />
+          <item target="array/config_autoBrightnessLevels" value="@array/config_autoBrightnessLevels" />
+          <item target="integer/config_autoBrightnessHbmAmbientLux" value="@integer/config_autoBrightnessHbmAmbientLux" />
+          <item target="integer/config_screenBrightnessDim" value="@integer/config_screenBrightnessDim" />
+          <item target="integer/config_screenBrightnessExtendedMaximum" value="@integer/config_screenBrightnessExtendedMaximum" />
+          <item target="integer/config_screenBrightnessSettingDefault" value="@integer/config_screenBrightnessSettingDefault" />
+          <item target="integer/config_screenBrightnessSettingMaximum" value="@integer/config_screenBrightnessSettingMaximum" />
+          <item target="integer/config_screenBrightnessSettingMinimum" value="@integer/config_screenBrightnessSettingMinimum" />
+          <item target="bool/config_allowAutoBrightnessWhileDozing" value="@bool/config_allowAutoBrightnessWhileDozing" />
+          <item target="bool/config_skipScreenOnBrightnessRamp" value="@bool/config_skipScreenOnBrightnessRamp" />
+        </overlay>
+        XML
+        fw=$(find port -type f -path '*/framework/framework-res.apk' -print); test -f "$fw"
+        printf '%s  %s\n' affea16489dbc35afa47bfe817bb5c7379c4edffb8b5175cd19d2bb56bb0fa7b "$fw" | sha256sum -c
+        "$bt/aapt2" compile --dir r21-overlay/res -o r21-compiled.zip
+        "$bt/aapt2" link -o r21-overlay-unsigned.apk --manifest r21-overlay/AndroidManifest.xml -I "$fw" --min-sdk-version 35 --target-sdk-version 36 r21-compiled.zip
+        keytool -genkeypair -keystore r21-test.p12 -storetype PKCS12 -storepass r21-temporary-only -keypass r21-temporary-only -alias r21 -keyalg RSA -keysize 2048 -validity 30 -dname 'CN=LUNA review only' > "$out/display-review/keytool.log" 2>&1
+        "$bt/zipalign" -f 4 r21-overlay-unsigned.apk r21-aligned.apk
+        apk="$out/system-delta/product/overlay/LunaDisplayReview.apk"
+        "$bt/apksigner" sign --ks r21-test.p12 --ks-pass pass:r21-temporary-only --key-pass pass:r21-temporary-only --out "$apk" r21-aligned.apk
+        "$bt/apksigner" verify --verbose "$apk" > "$out/display-review/signature.txt"
+        "$bt/aapt2" dump resources "$apk" > "$out/display-review/resources.txt"
+        "$bt/aapt2" dump overlayable "$fw" > "$out/display-review/target-overlayable.txt" || true
+        python3 - "$out" <<'PY_OVERLAY'
+        import pathlib,sys,xml.etree.ElementTree as E,json,hashlib
+        p=pathlib.Path;out=p(sys.argv[1]);base=p('port/product/overlay');dest=out/'system-delta/product/overlay';pkg='org.lunaos.m14.display.candidate';cfg=base/'config/config.xml';report={'overlay_staged':True,'test_signature_only':True,'runtime_verified':False,'idmap_verified':False,'existing_overlay_paths':[str(x.relative_to(base)) for x in sorted(base.rglob('*.apk'))]}
+        if cfg.is_file():
+         tree=E.parse(cfg);r=tree.getroot();assert r.tag=='config' and not any(x.get('package')==pkg for x in r.iter('overlay'));E.SubElement(r,'overlay',{'package':pkg,'enabled':'true','mutable':'false'});d=dest/'config/config.xml';d.parent.mkdir(parents=True,exist_ok=True);tree.write(d,encoding='utf-8',xml_declaration=True);report['config_staged']=True;report['original_config_sha256']=hashlib.sha256(cfg.read_bytes()).hexdigest()
+        else:report['config_staged']=False;report['activation']='legacy static manifest only; actual overlay precedence unverified'
+        (out/'display-review/status.json').write_text(json.dumps(report,indent=2))
+        PY_OVERLAY
+        idmap=$(command -v idmap2 || true); if [[ -z "$idmap" ]]; then idmap=$(find engine -type f -name idmap2 -print -quit); fi
+        if [[ -n "$idmap" ]] && "$idmap" create --target-apk-path "$fw" --overlay-apk-path "$apk" --idmap-path "$work/r21.idmap" --policy public --policy product > "$out/display-review/idmap.log" 2>&1; then "$idmap" dump --idmap-path "$work/r21.idmap" > "$out/display-review/idmap-dump.txt" 2>&1 || true; fi
+        # Inspect framework-target overlay manifests across all extracted partitions before promotion.
+        python3 - "$out" "$bt/aapt2" <<'PY_OVERLAY_SCAN'
+        import pathlib as P,subprocess as S,sys,json,re
+        p=P.Path;out=p(sys.argv[1]);tool=sys.argv[2];rows=[];configs=[]
+        for base in sorted(p('port').glob('*')):
+         for cfg in base.rglob('overlay/config/config.xml'):configs.append(str(cfg))
+         for f in base.rglob('*.apk'):
+          if 'overlay' not in f.parts:continue
+          x=S.run([tool,'dump','xmltree','--file','AndroidManifest.xml',str(f)],capture_output=True,text=True)
+          if x.returncode:continue
+          if re.search(r'android:targetPackage[^\n]*"android"',x.stdout):rows.append({'path':str(f),'manifest_overlay_lines':[s.strip() for s in x.stdout.splitlines() if any(k in s for k in ('targetPackage','isStatic','priority','targetName'))]})
+        (out/'display-review/competing-framework-overlays.json').write_text(json.dumps({'framework_target_overlays':rows,'configs':configs,'priority_candidate':9999,'runtime_verified':False},indent=2))
+        PY_OVERLAY_SCAN
+        rm -f r21-test.p12 r21-aligned.apk r21-overlay-unsigned.apk r21.idmap
+    - name: Retain signed thermal components and verified assets
+      id: ssrm
+      if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r22-report"; work="$RUNNER_TEMP/r22-work"; cd "$work"
+        mkdir -p "$out/ssrm-review"
+        python3 - "$out" <<'PY_SSRM_STAGE'
+        import pathlib,sys,hashlib,json,base64
+        p=pathlib.Path;out=p(sys.argv[1]);dest=out/'ssrm-review';port=p('port');report={'verified_source_apk': 'system/system/priv-app/SamsungDeviceHealthManagerService/SamsungDeviceHealthManagerService.apk', 'stock_policy_asset_hashes': {'siop_default': '4c3ea5b0c87ab29143202cf1f684eb8836edf8a23e3cc174c39d6b576b1c20e4', 'siop_model': 'a8044e2eab1aa0354f5e8af84681f981ef85cd44dc5b128f344a117e0995c88c', 'ssrm_default': '227755e2efe9310a540e2c6de8c73872818eb955a8c8e056ae50ff1f66c6fac7'}, 'policy_loader_key': 'siop_m14x_s5e8535', 'signed_apk_changed': False, 'thermal_protection_changed': False, 'signature_gate': 'BLOCKED: OEM shared UID APK must retain compatible signature; no APK replacement or signature bypass', 'runtime_verified': False}
+        apk=port/report['verified_source_apk'];assert hashlib.file_digest(apk.open('rb'),'sha256').hexdigest()=='aef04fbb6364ebfcb66a67de9f52a93d7bb9d00f88c4884cd6486ed76b165254'
+        assets={'siop_default': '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', 'siop_model': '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', 'ssrm_default': 'nFM+5TVa8IxMZ0WcQhu88CnBmpyrczEqyv8k7qsV2/w5TEgePqUzrVhMPHlNtao3BreLrOLZGQXppHpY165qpIaJIMmPfAuPoyFsuSNldi6Zkr+blWCpkZnTpxh+kvU6y6npLjp1AqzSOHe96rPwbYgoL0X0byvB5U/akt43KL4kix01IFTiNW3hyC4UO2ihiAtBdCSFcH21ewWQqap9eaG38Lw8hmvApVZP/Lva7MNjo4YwMEllfGUnoZPrS4wyMppZ0KFL4uZALfS/LxigzIvROEVrvNU5YpKvw8q8gJai3odBkJR/TcQ/uY9vpMJblgp7QvumQzbqDHVP7Xi44LtJ70GINPuTXsEJ+74yn2GukHg8xkMLnz/hoMjbe7IhL1TfbkORCm1jpn2jHGhKM4dqiJh5qdLObTdI+HGrVEF0ezssMjKgr5CBnZaXSzJ57fa+7VgHeCIpwV0Z8v/u9IFfKenrbYftMxjLlmgh0hCWF23x5QWQMyZ98Rm3fNe6bJ1ON4RkwDonhnaDoM8Xir58nhwflAhYKS5xdnMPM9S6LE5VWAI+s8tW0ti8wJTY84GY339D7tKLNyQqIwpTWhqKEpCa7/TZ5N+h2IpzwaiZe6T19W4kFUJ2ggfoE+vhBaSZ7FH0Gw8vUAMqxVhXLfrrN/JXtSefY1dvwPI7dAYQSWUa8MyD7akGG8WJ0YIX7oWmYmnMxGEkUoLSjM9nToeXTrPFwtUGd3L7kLE9EXBw5l41YmljudVvJCkr8JucOa6CaA0ssfHbXKp5N1IY6W1+ITVHDGOoDSUxfuAi9oQe4VMelLlh1C2R6/uG1MpYZIvADUNOCf6CHeY9t6vIttiNzCHwzPbERCxigFzW2bzLrvF7N0yf2g42eI2h1vu8ByaOYtdolD+K6yw04UUDqTrp9Hh+DRzRL3gFFpKif2Ll0/XHHma1nxkZswI+wTlP0Ocfrs0ewFMoQd4U+5UVTQuOjeOkUBu5b5ZEvqkEfZQYtfbVXiGZcaKXfFd5V73VZ516n2JRm85uRTgkHe807IfV0BJBSc3qJFzzjC35cAgM5GHXU2HPPmTeKt7WsOapCU2yR/RqjdTVfr359KY/x+EsdDKUJDREbGn6U50lWn0Lpfzj1bPX20R13H1lwS/VtN7mj6br+SZfIHGCF/MGx35RtmzFbnob0GchfEsnOKSN5x+VvkM3DPB+2eSt1p2V3J+nmb9SgEF4k/zMncAaDSnBrVXgS5vOEafd3YpRWUyA6L5ptwrvv0Tt/0kPP9zga4A70ORQ2dR7r/uRCV8+qpyPM2ZIbjreF5yxuBCmhGIHfp+oKEKUbxpjkDHP/WYiyjlyEFnAAIpX26qsFrrXpgY1G+kkiC+p6SEQnR8R8ZHRFT7k1pxSWwNsT/XPLsxSRZTsNA7YK7Y1cIZ3gDqHduu8t2rymMUMfhqVuMRWzLresrFoshNOcoDYeV1+muDNzJUXdMCp08pgmEq/WgvLXFdILhXWrezaV1TRUZ7al5K/VuBeGVqWGaFBx/6cafoBri8ppQwuJiiUT6tQltspPuFjoRzohbv/okp7KLAQLytXIsSgT2QDGgyjYpHEYMKUzSM7KN5WhAcOBG5ndAanqqN1wedzaQ/uAbFA1wb9dYHzV5/ovRdDJMpdpEc/ei2KLUT5HY7S+ofAROQJjfkoTrhHKh6WAZtyp7UzV5NeffUq16mDeg57b9KOnQ8GcLPGAJi4GgkRLm1xxw/tuKVWTmVBtNHA3ktJMv6Fw/bWjNCvkx0CRwloleUAq1TZVd+QVZ+27cZ7Chv1mb9Bh3/9L63aSwqkHkxtEc3ZiiLxzwB20JnVpXWK2IxMlLCcVlsKS2MgQCGUBZu8h2osgrscJ/dta7FBmI3W7HeFnE+/ViyjgXS7g5WX4lCV4sBCB+QY0pGSWV2izNcgrGzs/57BT7UDWLqI2q5C0WmcLki1AZq2EMNxOweiMOiuWjZPt9MIAQK90FXv2iJWtyrZeN/KadhszWNCHwRCXmcFiiTsuHZGHOKMOt/SVjOI8QkyLzaxnLtRlZg+T/qvwx0ndpq3mJuQP/vFEos76vJ1I381WLQAuMMHNb5FrnAwk4lEMMcEvPZZC2R6Ap+ySKT1TOgK2YEdhRJgwUldjJt4ypukbGxg66KQPcMsrm4sSw0rqbDJTALItpl2IAhuYfTilYXXNoT/KgrsR4yhhsIEcwtZz9vpo07HD8EO9cOb0/95UWv2R+RSEDXz0yhBUsRP4gU5Stl9xiImlDrCXWqxv9v4urCcrGLgbMjeWEMuxNWPeOs8hUCxbSOBKbF3VLVWD5Fd7wIbbKZGSvWVJ+E3Y1vIBiGnD3hfgGB1+KEp4m2+yJWnu6bdG6yFcgDrm5rvuH4kAtzHoM3Mm1YCXJssmHr1syq0c/JtPu5yf68VGFbdC6ERHF81tQXYHy40isDEyof1XmJAPlqG7m/k5aqofUMhYSVmUu1wejXsfhNVVRrswvTJWyewVc0PX3AhbSggKSy4GsCIeH9H4mx288dYEbt/US/X+SfDf2uxMDym/syGQCnEoQm4mXcnpTtrkqJzucBEZmtUeQjezITG954YLAUdFHHOYaSiKQqpPhKW3k0p99p/sQ/LCwnoh/+H+BtOtRlRAvKvNUl39nxcMZv7k0aIVTRS4QZErmqYm7vxmz3molq+WGaOw95hidJsLVy1Ylg3o4dCgajF/ql4xN+Py5ucTi1CvDnjZHRAWDTf7Sgnvef5rJ6GE3XfUCczBPrHZ5Rw8PiHKBuEM8bx8C854RGsIqmBVenc6Vv6WFlfeX6gqQcCA+HSE7IKp03b9bh9grzHHziucX7T/s1dJPfizGEN3M/yyWgo1l7Ys+NcDaHNgnFgHNX+d/LPKWkF6t3w9cpXioDni37eeq/FiIIeNBYrx/pbdO3+6UbX5HSh1H7fzaEfaDJhNTpO5hEpRFr/iU1HvwKltZaWzQNSAUG9OMmVB+emrzMc/HTTgcP4zd8VM68I1BIP7RHbzuglYXjBZTFRxmFIFpz+itcSPLVKj0lQdkRpTcHWdyPyloeC2p6ePgifIDAGi9b4Jc17qZTR0yOi/YU6OX7eRvJ6ig8dqGeRbU/jfGgMelFVoni00pr4+5tjj9gTzGoOUFqO0UaG6aaZZFIH+jk7BdK+Z59/9WzwoOk0y/aOByFZWEwpp7WR3b7DY5xufWccGhd6A7Z7W82KH8gEkKJ5scq/tAf20xqk2IwijlD3TxWsXR090J/22Ju56LnYrDiqCmXbnCuvO2jqJfjovQpsccvMHXt7B3GDGxWrYYHZQOja4LHrdZvTeUy9GhLfJGqIM69IBjxYul28JEHNQemx8cTlv1xdbJXUNQRVmi1EFMuKDdLQPiMOOV2QAOdab4DDDmbwFH5zqpIUZkc/mbpx2g70/PTY0iu1DHxfhVWYibLCSjiS99h1lKg2znStRNDAhmT92Zjr+pxDBD78Xmp1E060xq15qgkbsz2d0E8n+Bz2NtELKYk4gIqjJ0cNAIU1HcIRoLBn03Jezy2arY8NSJ/OZoExcjBSqDg9V4NeORlQMEmjeYmYWLMqEc3UNFLOVmhMtZXs0tEcT2FNZQ9bWBFOEOFh9mRkvKpdURsjTFXDVBVHvZBqGtWEEPbNgRfhDFgwSG7dw5lXaKtpsAD68AngaF4ohZ6aRC+k1LxHJDH33rMPEBEgB4Dv3B/gnUyZdh/nplhBk9P3HhPstKPJ3SkRcQs7XI9LGdBhe8v4QgQZxgPYvzregDpRK1w3//5WM0X5hwdVsRwDUgvZ6BzZU1SE+HE2p5dqG6Pat/jCf4e4dX23GNutx95ktFLKPgftuYrRTegsFgtQRh/j/e98pU7cCON0stCixzWLX2Y050D2WZil1QOnsqRl1T9oVLPGfw88sMHInVxbH0CyhgzFnjV8MvB7KJGtNOahzoQTHXJif7XGUZ5xJKSLX+gAuKKeUCnUJJPlNaKRWsvgSyTeMpe7x5OIKGu7pHFRSMHAHL/9Lxyhwe4xDmLCLLE+2kUYdcEz3O6pU1Dw/ki17IY+8Vd5FFltVZuEOToyVJeTWQQEx+uh6R3dgu1LZranyxYKUDFtjwSeeh9OwaKnLZ++lAdm2DPn6Jj191Ao8e8mEQIAua6lk49cqFrYSK8xRBxZoE2jNpCmuOdggno0RYdffIiqXC+9Zx0RtMGRuWpZ8xojRdnRTrg8Mjglx0Ik77M1elzEu3KwDgrIUi2rTSFszz9opdWhKGLglZZAgWlkKb2c2+aS31pMBfbhH3qCJ7E8SFtDePBmnB9SfgkaUbr2isZEt0uGAWoURI7aW9oMA+lm8dn4twBbZpfnIIob7ex5z1Maf6PzlEEXgLySQ/3J5SaEdkrnmxW41i5bnhG8cU7Q282QqmFjPKNxlDH1UnmVJpqjk8hfj8A1z3WLBQCySLEKhr4GtDtgyYibzZ4/lYgAKl5XwDNgvZVMDS5xYv49FAhRaAVk8e+/OF5f8YgXpuKIOSJldKWdT1AOdaAs7Ir7BQEgxG1hRPU7OF9+g2rhed69vEzb+AGHGj5xQNGf/Xe6f48796h0UI9SpcrEjsDANeJyGIYHrj8gcaIAaZeNewXxS0ZvJ5P0MR02m+n+eD5qJiahGZfnLFAuuugWNN5bPEw0+3TYUE4VHejRJuH2vID8zytZ7yc0rPbwJGm/AxA3iF/MgGzPYNJX8RTLw/drj3uyQe3YINpq3Nql9sGds4up1P64MgDH7kALLbDf1uz9ecXrfgVzKdj4VsshEQi6OR8KHNNH6NhEjn+ssBC0HsuAe5ajCNTFaFeq4zE/DrBfesJduhS5gE6ZDuVH/MxeUaJWIIW5ns8O0EthubXiTTN0fl1H0MGZJCjTyUnxWL7aDwH94mH/ikXfGPuGdj03NasijlMMnnVurCi5QJEEmbHK4Y8GzFMsMRH37eVAi0x4mRSnK1dJK0D/Rz5yCajZPZrl2APrwoZ+5L0Hvzvg9BUirvOZry6bZJgELz7YYIAZ2VXZrMR7Tea7rJuYHyyLUHQ2IdGUYxCwkqDRTm7JcAG1HfNzBE9McGVv9DzI1lHY08KokyOpD8MjgzTq3ZwpXsYJyXQgSmknRgIKXsUUKJFyFi6CTlkQx2iHo9Z5HpFDzKVtbevVMOnDbVOu09wSvba/2Eu2C/xbE54ZzkcKpbBCh+u0mKpkItwiHszF+iyNNSRQvP/CoCiDcnwfh1eXEdlHAqPs0x/pmuKwlQiKZICULXwkobwmqRi0FH37od/PXdYxi7l72c668DzsFTZb6Jpw+X0kCTv1sD091UlzEnPkWS5uSnC+JdkMl9JfZMV71LJYi33W+ic8fe0lZu2dNx8WB8K6E06JykjbUhfg91XXip7kCY7PkXU9fD/ghfvkzzsL+pCCuos1LI0/utfGuJvzOWvcN2FhUctJLsjNTis2bTfreqXHBpLuOOrQHe7TBDvWuP292y9iBXwANmEXxeOWHMvLj7sxvstsVQQWJim1h0NoazxyL4podotsBAm29ysy4nZnURs9Ot0vC9q7SudZJplde5fUTtPzDq58uAf4XgN6mabklAhaYT5YvCkUIkC3DgyL8Hu7qoi8mlve+pKcKWdj5bzHCnSN0nZ/u1MfaB1IPJHswnx58681DJ4vh8IYH7mksWiXlf6fUYgBqVvrbiSQR1vjsnHXzPyLCww5IFLjT+B5vuZHMncFGfHKP5XxHDg3YxyNbE7p0z/Zu0P967KqkFIigJ9bDrEJUh182QvcjOQQz0M71Qzpr0uZy5fS70Pjt89YNS1rnpmRjc9ig8JWS6NFHgZQK46TxYGuzpxMRqFeuybwHtswybcCH7Fk1A1zrLy2UjoDvUIQoCkfeBFv6hqsqm59uZx6oXZj7JygtCj5wuSoslTmZ+GMOzz5DWmAArgayCdy9v0cnD3zabOgVDGuQpk8JcMhA5+Ssy5ZBNvxGMn8or/uubrOn6oXE/ckTZJBjDZmq7ZBK72I0JoAXHoNL80x6+LIovTe4ckz5FJvhngFfdCPvK9K8MqfoA5C5jr9YoVGB/CeBU1OWz6DtiW5vlO0as3ec8YFmbUKq3pyS6DdGpDSSGAdvDUl51qvRfWkkdpNMERicR6XDopP2ia0JKD7ie9btMuwPeob20JAUJxPfMLLRDP3QmoZGgNUvDKdxeSzB30Or3LOzqiXiqblv0KxvGhiZBygjfkQDwaOZvg5zd3dHw/axOuZW8WxXaC/Bm5OxW2iuFmnI1SMDX9bmVIU+i+gajhbHF8jj98rsYH70BUsiLrN2rSBXEMP2qeCFcRpRGj5MADq69xpSHaH6sMpHEBVoCHooWknrO3MMdQAYogjST9lUkt0xHUUV5jESUijTXKPR4LCG4F/YOK4CIqNLVmwU8jaL7QIALIEywFM6y97Kk+FPQ+YpK4kysytl572wLPIohf6qatig5XOjMj0w6uIkE2FBEeuUq6BOcIP/Aik0fWCLrtVf1via1T+oFbIVqBWLn0Gp3zwolj/tf1zzTtspK4j4+Xj+FxSu6alcnKyRKZRT8uzgzWy423vaa5lABqcWKCUa06BgF8tEEwhFxrCGUZA+0BMHvBDeA7YBpx5e9FNeTbBVL1tETRdYjK3wBuK9VcmhWGv+QIa/iwq8vYeVtG6C1FtCIIi6OeiuBRH6bZVjnpV6kwtICQupicrjUZYtdVTFuO9Pvx+bi1Q0FlRiz2DQg9nyD/Q+bmMzxJHPAybjEUUlpRK5Ym61J3B5JGcJAvFQKT8pQrhddYnROyuYYdXijIgq97LswRVFn4jLvKaKJBvIbJ0GjKXrj3NC6q94/PK52lBCG0BA/DwzsR488ZtfHgSRGnIMjxLuyqLZPXqscMFrtT4r4ehEtVdu+iBfPLQtuISfO5Nw1Ldr5aCfguB4aADY+YlwQ6OrXllFy+qrDo96wY1VLUP2OrIS6efKRSXJWqMuxa11qb5mmMhMrveid8vmd85t/H8ZMxfVh69hT2kE8OMDnFb9lY4orvyDoxXMaxlUsRp9Bw7Fu3/Bd8W1q2Qdb/er7A0mkOK9lsyWUUacQO6+iv1vhO3LJwKk5tHXPMG0/5JoKHGEOYS6nutL+jDUi/4s7MzDwv4g9ZP0LJbPp4tIu7lM8o1cY8/f+bqbuH7yqYRvX9ZF0XbSD1xoLUEn3wQZPhTXgUFkDtDadVvOvXugziC6sxtYlcE+YytWu6N/r08sKLlSRBjGccphMu+IAyEDuWRk6ARRWbauyhG1LbtgVURgpNnfZefgD6NR69FwbHZSu4MaFfwzE2tioTYrrcMgnZKc8o14Yj9pmDj1ncg5eEuabW9RahyToYymQngaJDZ4dh0t0zdSEjyY2aO2Xd93DfH0E1+9le2oERAM6Nw7FM+LNV26F4KAh8tfs+yQ5RLYW/1eiIKbiPtDnjFVVwuABKOfhTV6G3rmxxmjSgSHf7HkRhiP3hMqwjKwLcJ5tG5f8OVa4HCKt4LGCR3CBo++1UOVOZiKWd/M3n97shBvxR4RAnG3dHt9Qk0v/Q+/RdVpust8m7wfX/+tmBLuWtczbqfuTzZZgUvQHHxb7uLBWfZ5J2mhXFy/nti3PQJ4huSU1g8HD7ykimVA82J1W8Kaj57p0nDz1WPAoU2sWWihd0G/R9vFRHX9QMYHTFOm3qzB/3lyyV9g0VFatKEt9xaNSYIm7gSc/vYefgf7eno2/bknN6AK+AQ4Gsrw9R7c1juC36pyzYMwMiUsudiiZIBSL37DDGjAziSyiifYrcvyZ/K0SKHyEcJGzefMQfANjemrrGC26Wzb858a1koE1DzB6AipT1miY1UlGjB8V7r4zupFUb0i4l/PDVPlKod9hIUiLQcaJXoEM4NW2v6Wg1VHRZqNIs8wxCenUoZr9FDwjEqLdIBcrN0wNcCMQ3M9Pj9gF4PwVx9mTIslvRa4UjNm7EPcyIo1dPfUPh5p605IzDtwMhnf65+ZaOSt+smIPmO7i2BRM4FKSQHkez/Mis5ZsO1uoqlbvTeraJY57MNidxjeUoL6IhIProuxHe2KdM+aB8O4H1xPkajF/MfNo3+Uylh6XI81VRI7GEL+yWQ0HYYJl1TMr1s0Sqlgl895aqxL7R+8cGvlECKlx/6m/oMRDcJdaV/RwRsJLKrBg8UFySUTO/+1Wf3r/q/Vku2msmRSor68R6EDYfPc2KCKxQcF5Q+bA2Jjw/1gHgWlr4cBlzXcTbYuwS8tQvn9QE1fV8fo1Kc7vYJxPXaqJukxU+VMtzmPDsanregDsguIvhoi+ASXvQ21A20kPtrRoFG5LF/pUVHUaIuSPWWl/38jMFaICJCAocvBRI4GyVpKunCk5Y2NU4sg4rsEbvu3sfkbYIuqlDSJs3aEszpJvQot0gIkRLQjxYjblBl5dtJbDgR85Vs6rWB4FOIqoTtjAzCGkQ+10nOz8fL8IKg2F9ZXXIc+7gX8e8i0ZFD7FrxSh0gOy9X/+ncDr4USsy2rF/3DgVsnmbgutWH2mKbQTRQuHkKpO/vEy4UqXx4HFV72AuR6XMPA40sFwmxEjApmTDlnHGczjEXkDQCAn/zvSQCNJbFNOBPUjD+iy6NLRR2sRSecPMyMdlAct/JAFLlYOUzyDoyE3P6RtdjydaTxi83yGAhufMIv9nv/L30iLwwp9t8ajVaaSasx6+nT4zJB8q1Y1LIcyCb5306WWlcElKarsAIQgrZ0upYdhBzp1fNCNx3SojuXr/TnC5JwJiZgypabSY7eHkFs5Km99Ci8uCLEpLfuX1M04VakhPdISMDCVd13RLjY8ZRd7iA952xTw7lTPt8gQil6difcQY59WR6evgz+7d4VHlNxumQwpvGvEn7vaRlK1l+lem64TaSL7i9oEIXZQK3+c/8skq/V6gMoeyURLTKmfkVIfDCW2JmJA286/+Id79RivjCj0HxNj4PhdolrGy17SFsST4goCG4lIXRQ9MrGlNkfpVUs2BCB/D7xfRmWkG7a8pHirIj7bXorYLF+SFDUCRScjGJ1EEOiQcbhRvvNdQLs64BYwbQMVTd2TcpGRhYB48e5UGS/sc7tmECZVGSWC+nzTKPYvPJD7cRU1o1b2FXJQHMGzBKWAnLwASTjhU5fMHACNnnZxsaR0sNKJAR6RiaHQBITWC5pCYeEMP7fuMDhJnJLbMR1omX1xziHOIrccXoFtH9+yIKHs2FafElWjdmgXtlCCzVupRFbD+TvedMiTzgE35VRRU8/xwZ/lLqtOQQ7gAkezsdMR0tM2jxh+XJVrYyX2rNI3PQtMLutK2mcWPnLpLfPqlh3Zduf2M7zsjlIWDQFV+5W0fWwXyqDpnBKQLw4PsN+yRJLkGKWHP4rn+ZoeqZTfnJyC4HWT97oz/wwZtcJgoHchkq'}
+        for n,s in assets.items():
+         b=base64.b64decode(s);assert hashlib.sha256(b).hexdigest()==report['stock_policy_asset_hashes'][n];(dest/n).write_bytes(b)
+        report.update({'signed_apk_unchanged':True,'ssrm_jar_unchanged':True,'status':'BLOCKED_NO_PROVEN_SIGNATURE_COMPATIBLE_LOADER','runtime_verified':False});(dest/'status.json').write_text(json.dumps(report,indent=2))
+        PY_SSRM_STAGE
+        python3 - "$out" <<'PY_SSRM_GATE'
+        import pathlib as P,json,sys
+        p=P.Path;out=p(sys.argv[1]);status=p(out/'ssrm-review/status.json');r=json.loads(status.read_text());r.update({'m14_stock_apk_selected_framework_refs_unresolved':4,'a16_candidate_selected_refs_unresolved':0,'a16_candidate_m14_policy_gate_pass':False,'release_gate':'BLOCKED: no proven OEM-signed policy loader for M14; no signature or thermal bypass','device_test_required':True});status.write_text(json.dumps(r,indent=2))
+        PY_SSRM_GATE
+    - name: Include reversible future device blur test
+      id: blur
+      if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r22-report"; work="$RUNNER_TEMP/r22-work"; cd "$work"
+        mkdir -p "$out/blur-review"
+        cat > "$out/blur-review/blur-test-on-future-device.sh" <<'BLUR'
+        #!/bin/sh
+        # ADB only on a future test device; does not run during workflow. Do not run on current stock.
+        set -eu
+        mode="${1:-inspect}"; state="${2:-luna-blur-backup.txt}"
+        case "$mode" in
+         inspect) adb shell settings get global accessibility_reduce_transparency; adb shell settings --user 0 get system accessibility_reduce_transparency;;
+         apply) test ! -e "$state"; adb shell settings get global accessibility_reduce_transparency | tr -d '\r' > "$state"; adb shell settings put global accessibility_reduce_transparency 1; adb shell settings get global accessibility_reduce_transparency; adb shell settings --user 0 get system accessibility_reduce_transparency;;
+         restore) test -f "$state"; value=$(cat "$state"); case "$value" in null) adb shell settings delete global accessibility_reduce_transparency;; 0|1) adb shell settings put global accessibility_reduce_transparency "$value";; *) echo 'Unexpected backup; restore manually'; exit 1;; esac;;
+         *) exit 2;;
+        esac
+        BLUR
+        printf '%s\n' 'Only reversible future device test. No stock device change, no boot default override.' > "$out/blur-review/status.txt"
+    - name: Collect integration outcomes
+      if: always()
+      shell: bash
+      run: |
+        set -eu
+        out="$GITHUB_WORKSPACE/r22-report"; mkdir -p "$out"
+        cat > "$out/README.txt" <<'EOF'
+        NOT FLASHABLE. R22 contains actual repacked review candidates if size permits, staged AI changes and display overlay. No ROM/super image, no AVB modifications, no device tests. SSRM remains a release blocker.
+        EOF
+        cat > "$out/workflow-outcomes.txt" <<'STATUS'
+        base=${{ steps.base.outcome }}
+        kernel_input=${{ steps.kernel_input.outcome }}
+        avb=${{ steps.avb.outcome }}
+        boot=${{ steps.boot.outcome }}
+        ai=${{ steps.ai.outcome }}
+        display=${{ steps.display.outcome }}
+        ssrm=${{ steps.ssrm.outcome }}
+        blur=${{ steps.blur.outcome }}
+        STATUS
+        python3 - "$out" <<'PY_GATE'
+        import pathlib as P,json,sys
+        p=P.Path(sys.argv[1]);read=lambda n:json.loads((p/n).read_text()) if (p/n).exists() else {}
+        b=read('boot-review/boot-preparation.json');a=read('avb-read-only.json');d=read('display-review/status.json');s=read('ssrm-review/status.json');ai=read('ai-review/status.json');gate={'boot_payload_ready':b.get('boot',{}).get('status')=='UNSIGNED_REVIEW_PAYLOAD','vendor_boot_payload_ready':b.get('vendor_boot',{}).get('status')=='UNSIGNED_REVIEW_PAYLOAD','original_vbmeta_verified_read_only':a.get('vbmeta_changed') is False,'ai_staged_in_extracted_tree':ai.get('quarantined_count')==10,'display_runtime_verified':False,'ssrm_release_blocker':True,'flashable_rom_created':False,'device_test_authorized_by_static_checks':False,'reason':'SSRM signed policy loader unresolved; device boot/overlay and original AVB acceptance unproven; no flashable output'};(p/'release-gate.json').write_text(json.dumps(gate,indent=2));print(json.dumps(gate,indent=2))
+        PY_GATE
+        (cd "$out"; find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+        cat "$out/workflow-outcomes.txt" >> "$GITHUB_STEP_SUMMARY"
+    - name: Upload one staged integration package
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R22-BOOT-INTEGRATION-NOT-FLASHABLE
+        path: r22-report/
+        retention-days: 7
+        if-no-files-found: error
