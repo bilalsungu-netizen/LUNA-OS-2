@@ -1,0 +1,380 @@
+name: LUNA Lite 8.5 R17 - isolated idmap and vibrator module candidate
+'on':
+  workflow_dispatch:
+    inputs:
+      recore_url:
+        description: Original ReCoreUI M14 ZIP
+        required: true
+        type: string
+        default: https://huggingface.co/datasets/Abhinav2654/RecoreUI-Revamp/resolve/main/releases/m14x/ReCore-Revamp_8.5_SM-M146B_signed.zip
+      build_kernel:
+        description: Rebuild exact R1 source to recover missing matching dc_vibrator.ko
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  display:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - name: Verify signed candidate with isolated Android 16 idmap2
+      shell: bash
+      env:
+        RECORE_URL: ${{ inputs.recore_url }}
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r17-display-report"; mkdir -p "$out"
+        echo 'R17 isolated display idmap test. NOT FLASHABLE. No ROM output.' > "$out/README.txt"
+        work="$RUNNER_TEMP/r17-display"; mkdir -p "$work"; cd "$work"
+        sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"; bt="$sdk/build-tools/36.0.0"
+        if [[ ! -x "$bt/aapt2" || ! -x "$bt/dexdump" ]]; then "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --install 'build-tools;36.0.0'; fi
+        sudo apt-get update -qq; sudo apt-get install -y -qq e2fsprogs
+        sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        python3 -c 'import shutil; assert shutil.disk_usage(".").free >= 25*2**30, "Need 25 GiB free"'
+        git init engine
+        git -C engine remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+        git -C engine fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+        git -C engine checkout --detach FETCH_HEAD
+        test "$(git -C engine rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+        chmod +x engine/prebuilts/android-tools/{lpunpack,simg2img} engine/prebuilts/erofs-utils/fsck.erofs
+        [[ "$RECORE_URL" == https://* ]]
+        curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --output original.zip "$RECORE_URL"
+        python3 - <<'PY_EXTRACT'
+        import zipfile,shutil
+        from pathlib import Path
+        with zipfile.ZipFile('original.zip') as z:
+            entries=[i for i in z.infolist() if Path(i.filename).name=='super.img' and not i.is_dir()]
+            assert len(entries)==1,'Expected unique super.img'
+            with z.open(entries[0]) as s,open('super.img','xb') as d:shutil.copyfileobj(s,d,8*1024**2)
+        PY_EXTRACT
+        python3 - "$out" <<'PY_BOOT'
+        import zipfile,hashlib,json,sys
+        from pathlib import Path
+        with zipfile.ZipFile('original.zip') as z:
+            rows=[]
+            for i in z.infolist():
+                if Path(i.filename).name in ('boot.img','init_boot.img','vendor_boot.img','dtbo.img','vbmeta.img','vendor_kernel_boot.img') and not i.is_dir():
+                    with z.open(i) as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+                    rows.append({'path':i.filename,'size':i.file_size,'sha256':digest})
+            (Path(sys.argv[1])/'original-boot-chain.json').write_text(json.dumps({'entries':rows,'kernel_modified':False,'rootless_verified':False},indent=2))
+        PY_BOOT
+        rm original.zip
+        if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then engine/prebuilts/android-tools/simg2img super.img super.raw; rm super.img; mv super.raw super.img; fi
+        sha256sum super.img > "$out/port-super-sha256.txt"
+        test "$(cut -d' ' -f1 "$out/port-super-sha256.txt")" = bb1969354189bc1e6a8dc39b82863208636a835120ed4835e2e8dec689f6632d
+        mkdir parts port
+        engine/prebuilts/android-tools/lpunpack super.img parts; rm super.img
+        for p in parts/*.img; do
+          name=$(basename "$p" .img)
+          case "$name" in system|system_a|system_b|product|product_a|product_b) ;; *) rm "$p"; continue;; esac
+          [[ $(stat -c %s "$p") -gt 4096 ]] || { rm "$p"; continue; }
+          mkdir "port/$name"
+          if [[ $(od -An -tx1 -j1024 -N4 "$p" | tr -d ' \n') == e2e1f5e0 ]]; then engine/prebuilts/erofs-utils/fsck.erofs --extract="port/$name" "$p"
+          elif [[ $(od -An -tx1 -j1080 -N2 "$p" | tr -d ' \n') == 53ef ]]; then debugfs -R "rdump / port/$name" "$p"
+          else echo "Unknown filesystem $name"; exit 1; fi
+          rm "$p"
+        done
+        export OUT="$out" BT="$bt" WORK="$work"
+        mkdir -p overlay/res/values overlay/res/xml
+        cat > overlay/res/values/display.xml <<'VALUES'
+        <resources>
+          <integer-array name="config_HysteresisBrightInputLux">
+            <item>0</item>
+            <item>8</item>
+            <item>15</item>
+            <item>30</item>
+            <item>50</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>300</item>
+            <item>500</item>
+            <item>700</item>
+            <item>1000</item>
+            <item>2000</item>
+            <item>3000</item>
+            <item>4000</item>
+          </integer-array>
+          <integer-array name="config_HysteresisBrightOutputLux">
+            <item>8</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>300</item>
+            <item>300</item>
+            <item>500</item>
+            <item>700</item>
+            <item>1000</item>
+            <item>2000</item>
+            <item>2000</item>
+            <item>2000</item>
+            <item>3000</item>
+            <item>4000</item>
+            <item>4000</item>
+          </integer-array>
+          <integer-array name="config_HysteresisDarkInputLux">
+            <item>0</item>
+            <item>8</item>
+            <item>15</item>
+            <item>30</item>
+            <item>50</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>300</item>
+            <item>500</item>
+            <item>700</item>
+            <item>1000</item>
+            <item>2000</item>
+            <item>3000</item>
+            <item>4000</item>
+          </integer-array>
+          <integer-array name="config_HysteresisDarkOutputLux">
+            <item>0</item>
+            <item>0</item>
+            <item>0</item>
+            <item>8</item>
+            <item>8</item>
+            <item>30</item>
+            <item>30</item>
+            <item>50</item>
+            <item>50</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>500</item>
+            <item>2000</item>
+            <item>3000</item>
+          </integer-array>
+          <integer-array name="config_autoBrightnessLcdBacklightValues">
+            <item>7</item>
+            <item>34</item>
+            <item>50</item>
+            <item>70</item>
+            <item>73</item>
+            <item>75</item>
+            <item>78</item>
+            <item>81</item>
+            <item>85</item>
+            <item>95</item>
+            <item>108</item>
+            <item>129</item>
+            <item>194</item>
+            <item>255</item>
+            <item>306</item>
+          </integer-array>
+          <integer-array name="config_autoBrightnessLevels">
+            <item>8</item>
+            <item>15</item>
+            <item>30</item>
+            <item>50</item>
+            <item>70</item>
+            <item>100</item>
+            <item>200</item>
+            <item>300</item>
+            <item>500</item>
+            <item>700</item>
+            <item>1000</item>
+            <item>2000</item>
+            <item>3000</item>
+            <item>4000</item>
+          </integer-array>
+          <integer name="config_autoBrightnessHbmAmbientLux">3000</integer>
+          <integer name="config_screenBrightnessDim">7</integer>
+          <integer name="config_screenBrightnessExtendedMaximum">306</integer>
+          <integer name="config_screenBrightnessSettingDefault">128</integer>
+          <integer name="config_screenBrightnessSettingMaximum">255</integer>
+          <integer name="config_screenBrightnessSettingMinimum">1</integer>
+        </resources>
+        VALUES
+        cat > overlay/res/xml/overlays.xml <<'MAP'
+        <overlay>
+          <item target="array/config_HysteresisBrightInputLux" value="@array/config_HysteresisBrightInputLux"/>
+          <item target="array/config_HysteresisBrightOutputLux" value="@array/config_HysteresisBrightOutputLux"/>
+          <item target="array/config_HysteresisDarkInputLux" value="@array/config_HysteresisDarkInputLux"/>
+          <item target="array/config_HysteresisDarkOutputLux" value="@array/config_HysteresisDarkOutputLux"/>
+          <item target="array/config_autoBrightnessLcdBacklightValues" value="@array/config_autoBrightnessLcdBacklightValues"/>
+          <item target="array/config_autoBrightnessLevels" value="@array/config_autoBrightnessLevels"/>
+          <item target="integer/config_autoBrightnessHbmAmbientLux" value="@integer/config_autoBrightnessHbmAmbientLux"/>
+          <item target="integer/config_screenBrightnessDim" value="@integer/config_screenBrightnessDim"/>
+          <item target="integer/config_screenBrightnessExtendedMaximum" value="@integer/config_screenBrightnessExtendedMaximum"/>
+          <item target="integer/config_screenBrightnessSettingDefault" value="@integer/config_screenBrightnessSettingDefault"/>
+          <item target="integer/config_screenBrightnessSettingMaximum" value="@integer/config_screenBrightnessSettingMaximum"/>
+          <item target="integer/config_screenBrightnessSettingMinimum" value="@integer/config_screenBrightnessSettingMinimum"/>
+        </overlay>
+        MAP
+        cat > overlay/AndroidManifest.xml <<'MANIFEST'
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.lunaos.m14.display.candidate"><uses-sdk android:minSdkVersion="35" android:targetSdkVersion="36"/><overlay android:targetPackage="android" android:resourcesMap="@xml/overlays" android:isStatic="true" android:priority="1"/><application android:hasCode="false"/></manifest>
+        MANIFEST
+        cp -a overlay "$out/overlay-source"
+
+        fw=$(find port -type f -path '*/framework/framework-res.apk' -print)
+        [[ -f "$fw" ]]
+        echo 'affea16489dbc35afa47bfe817bb5c7379c4edffb8b5175cd19d2bb56bb0fa7b  '"$fw" | sha256sum -c
+        "$bt/aapt2" compile --dir overlay/res -o compiled.zip
+        "$bt/aapt2" link -o overlay-unsigned.apk --manifest overlay/AndroidManifest.xml -I "$fw" --min-sdk-version 35 --target-sdk-version 36 compiled.zip
+        keytool -genkeypair -keystore ephemeral.p12 -storetype PKCS12 -storepass r17-temporary-only -alias r17 -keyalg RSA -keysize 2048 -validity 2 -dname 'CN=LUNA R17 isolated test' > "$out/keytool.log" 2>&1
+        "$bt/zipalign" -f 4 overlay-unsigned.apk overlay-aligned.apk
+        "$bt/apksigner" sign --ks ephemeral.p12 --ks-pass pass:r17-temporary-only --out overlay-test.apk overlay-aligned.apk
+        "$bt/apksigner" verify --verbose --print-certs overlay-test.apk > "$out/overlay-signature.txt"
+        "$bt/aapt2" dump resources "$fw" > target-resources.txt
+        "$bt/aapt2" dump resources overlay-test.apk > "$out/overlay-resources.txt"
+        "$bt/aapt2" dump overlayable "$fw" > "$out/target-overlayable.txt" 2>&1 || true
+        # Do not publish APK, private key, boot chain, partitions, or idmap binary.
+        cp "$fw" target.apk
+        rm -rf port parts ephemeral.p12 overlay-unsigned.apk overlay-aligned.apk
+        # Record exact R16 namespace ambiguity and leave the default unchanged.
+        cat > "$out/blur-decision.txt" <<'TXT'
+        SecSettings uses Global.putInt for accessibility_reduce_transparency; SystemUI/framework use System.getInt/getUriFor. Namespace redirection must be verified on Samsung, not an AOSP emulator. No default modification. No animation scale changes.
+        TXT
+        # Prefer the Android 16 idmap2 executable in an isolated SDK emulator.
+        # No device / Samsung runtime validation is inferred from this test.
+        if [[ ! -e /dev/kvm ]]; then echo 'BLOCKED: /dev/kvm absent' > "$out/status.txt"; exit 1; fi
+        sudo chmod 0666 /dev/kvm
+        manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+        image='system-images;android-36;google_apis;x86_64'
+        "$manager" --sdk_root="$sdk" --install 'emulator' 'platform-tools' "$image" > "$out/sdk-install.log" 2>&1
+        export PATH="$sdk/platform-tools:$sdk/emulator:$sdk/cmdline-tools/latest/bin:$PATH"
+        echo no | avdmanager create avd --force --name luna-r17 --package "$image" > "$out/avd-create.log" 2>&1
+        emulator -avd luna-r17 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 2048 > "$work/emulator.log" 2>&1 &
+        emu_pid=$!
+        trap 'adb -s emulator-5554 emu kill >/dev/null 2>&1 || true; kill "$emu_pid" 2>/dev/null || true; tail -100 "$work/emulator.log" > "$out/emulator-tail.log"; rm -f "$work/target.apk" "$work/overlay-test.apk"' EXIT
+        export ANDROID_SERIAL=emulator-5554
+        timeout 240 adb wait-for-device
+        for i in $(seq 1 90); do [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]] && break; sleep 4; done
+        [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]
+        adb shell getprop ro.build.version.sdk > "$out/emulator-sdk.txt"
+        [[ $(tr -d '\r\n' < "$out/emulator-sdk.txt") == 36 ]]
+        adb shell idmap2 --help > "$out/idmap-help.txt" 2>&1 || true
+        adb shell mkdir -p /data/local/tmp/luna-r17
+        adb push target.apk /data/local/tmp/luna-r17/target.apk
+        adb push overlay-test.apk /data/local/tmp/luna-r17/overlay.apk
+        if adb shell idmap2 create --target-apk-path /data/local/tmp/luna-r17/target.apk --overlay-apk-path /data/local/tmp/luna-r17/overlay.apk --idmap-path /data/local/tmp/luna-r17/test.idmap --policy public --policy product > "$out/idmap-create.log" 2>&1; then
+          adb shell idmap2 dump --idmap-path /data/local/tmp/luna-r17/test.idmap > "$out/idmap-dump.txt" 2>&1
+          python3 - "$out" <<'PY_MAP'
+        import pathlib,re,sys,xml.etree.ElementTree as ET,json
+        out=pathlib.Path(sys.argv[1]); text=(out/'idmap-dump.txt').read_text(); resources=pathlib.Path('target-resources.txt').read_text()
+        expected=[x.attrib['target'] for x in ET.parse('overlay/res/xml/overlays.xml').getroot()]
+        # Resource names or their exact target IDs must appear as mapping entries, not merely in headers.
+        found=[]
+        for n in expected:
+            ids=re.findall(r'(?im)^\s*resource\s+(0x[0-9a-f]+)\s+(?:android:)?'+re.escape(n)+r'(?:\s|$)',resources)
+            if any(re.search(r'^\s*'+re.escape(i)+r'\s*->',text,re.M|re.I) for i in ids) or any(n in l and '->' in l for l in text.splitlines()): found.append(n)
+        status={'expected':expected,'mapped':found,'all_mapped':len(found)==len(expected),'policy_simulated':'public,product','samsung_runtime_verified':False,'rom_created':False,'overlay_installed':False}
+        (out/'idmap-result.json').write_text(json.dumps(status,indent=2))
+        (out/'status.txt').write_text('IDMAP_CREATED; '+str(len(found))+'/'+str(len(expected))+' exact mappings confirmed; Samsung policy/priority and runtime still unverified.\n')
+        PY_MAP
+        else
+          echo 'IDMAP_REJECTED_OR_UNAVAILABLE: no integration' > "$out/status.txt"
+          exit 1
+        fi
+    - name: Upload display diagnostics
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R17-DISPLAY-NOT-FLASHABLE
+        path: r17-display-report/
+        if-no-files-found: error
+        retention-days: 7
+  kernel:
+    if: ${{ inputs.build_kernel }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - name: Compile matched rootless Hunter module candidate
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/r17-kernel-report"
+        mkdir -p "$out"
+        printf '%s\n' 'EXPERIMENTAL SOURCE BUILD ONLY. NOT FLASHABLE. No boot image, root injection or ROM publication.' > "$out/README.txt"
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq build-essential bc bison flex libssl-dev libelf-dev dwarves rsync cpio kmod device-tree-compiler lz4 libncurses-dev python3 zstd
+        work="$RUNNER_TEMP/r17-hunter"
+        mkdir -p "$work"; cd "$work"
+        git init kernel
+        git -C kernel remote add origin https://github.com/devhunter1/android_kernel_samsung_s5e8535.git
+        git -C kernel fetch --depth=1 origin 906601a25962356b037817ed5deaa483b44b9233
+        git -C kernel checkout --detach FETCH_HEAD
+        test "$(git -C kernel rev-parse HEAD)" = 906601a25962356b037817ed5deaa483b44b9233
+        cd kernel
+        cp COPYING "$out/KERNEL-COPYING.txt"
+        git rev-parse HEAD > "$out/source-commit.txt"
+        git ls-files > "$out/source-paths.txt"
+        python3 - "$out" <<'PY_GATE'
+        import pathlib,re,sys
+        out=pathlib.Path(sys.argv[1]); cfg=pathlib.Path('arch/arm64/configs/m14x_defconfig')
+        assert cfg.is_file(),'M14 config absent'
+        s=cfg.read_text(); (out/'m14x-source-defconfig.txt').write_text(s)
+        paths=(out/'source-paths.txt').read_text().splitlines()
+        rootpaths=[p for p in paths if re.search(r'(^|/)(kernelsu(?:-next)?|sukisu(?:-ultra)?|susfs|apatch|magisk)(/|$)',p,re.I)]
+        (out/'root-paths.txt').write_text('\n'.join(rootpaths)+'\n')
+        assert not rootpaths,'Unexpected root-related tracked source paths; manual review required'
+        assert re.search(r'^CONFIG_SECURITY_SELINUX=y$',s,re.M),'SELinux absent'
+        PY_GATE
+        # No root setup scripts are run. Use the toolchain specified by Hunter's source build script.
+        mkdir -p "$work/clang"
+        curl --fail --location --retry 3 --output "$work/clang.tar.gz" 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784d.tar.gz'
+        sha256sum "$work/clang.tar.gz" > "$out/toolchain-archive.sha256"
+        tar -xzf "$work/clang.tar.gz" -C "$work/clang"
+        rm "$work/clang.tar.gz"
+        export PATH="$work/clang/bin:$PATH"
+        clang --version > "$out/toolchain-version.txt"
+        export ARCH=arm64 LLVM=1 LLVM_IAS=1 TARGET_SOC=s5e8535 PLATFORM_VERSION=13 ANDROID_MAJOR_VERSION=t DTC_FLAGS='-@' DEPMOD=depmod
+        make m14x_defconfig 2>&1 | tee "$out/configure.log"
+        make olddefconfig 2>&1 | tee -a "$out/configure.log"
+        cp .config "$out/resolved-config.txt"
+        python3 - "$out" <<'PY_CONFIG'
+        import re,sys,json,pathlib
+        out=pathlib.Path(sys.argv[1]);s=pathlib.Path('.config').read_text(); root=[x for x in s.splitlines() if re.match(r'CONFIG_(?:KSU|KERNELSU|SUSFS|APATCH|MAGISK|SUKISU)[A-Z0-9_]*=(?:y|m)$',x)]
+        keys=['CONFIG_SECURITY_SELINUX','CONFIG_SECURITY_SELINUX_DEVELOP','CONFIG_MODVERSIONS','CONFIG_MODULE_SIG','CONFIG_MODULE_SIG_FORCE','CONFIG_DRM_SAMSUNG_DPU','CONFIG_DRM_SAMSUNG_HIBERNATION','CONFIG_DRM_SAMSUNG_HIBERNATION_EARLY_WAKEUP','CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL','CONFIG_ZRAM','CONFIG_ZRAM_WRITEBACK','CONFIG_THERMAL']
+        r={'target':'SM-M146B','source':'Hunter lineage-23.2','flashable':False,'runtime_rootless_verified':False,'runtime_selinux_verified':False,'vendor_abi_verified':False,'enabled_root_options':root,'config':{k:next((x for x in s.splitlines() if x.startswith(k+'=') or x=='# '+k+' is not set'),'absent') for k in keys}}
+        (out/'config-audit.json').write_text(json.dumps(r,indent=2)+'\n')
+        assert not root,'Root configuration enabled'
+        assert 'CONFIG_SECURITY_SELINUX=y' in s.splitlines(),'SELinux missing'
+        PY_CONFIG
+        # Compile a real kernel and its modules; no repack into boot.img or flashable zip.
+        make -j"$(nproc)" Image modules 2>&1 | tee "$out/build.log"
+        test -s arch/arm64/boot/Image
+        test -s Module.symvers
+        make -s kernelrelease > "$out/kernel-release.txt"
+        cp Module.symvers "$out/Module.symvers"
+
+        # R1 did not retain the built module. Do not patch CRCs or force module loads.
+        test "$(grep -c '^CONFIG_DC_VIBRATOR=m$' .config)" = 1
+        module=drivers/vibrator/dc/dc_vibrator.ko
+        test -s "$module"
+        modinfo "$module" > "$out/dc-vibrator-modinfo.txt"
+        modprobe --dump-modversions "$module" > "$out/dc-vibrator-versions.txt"
+        python3 - "$out" <<'PY_CRC'
+        import pathlib,sys,json,collections
+        out=pathlib.Path(sys.argv[1]); providers=collections.defaultdict(set)
+        for l in pathlib.Path('Module.symvers').read_text().splitlines():
+            f=l.split()
+            if len(f)>=3: providers[f[1]].add(int(f[0],16))
+        req={}
+        for l in (out/'dc-vibrator-versions.txt').read_text().splitlines():
+            f=l.split(); assert len(f)==2,l; req[f[1]]=int(f[0],16)
+        assert req,'No modversions found'
+        bad=[s for s,c in req.items() if providers.get(s)!= {c}]
+        prior={'sec_vibrator_unregister':0x05d5732d,'sec_vibrator_register':0xa2c9b8ac}
+        match={s:req.get(s)==c for s,c in prior.items()}
+        status={'required_symbols':len(req),'mismatches_or_ambiguous':bad,'matches_R2_hunter_two_symbols':match,'rootless_runtime_verified':False,'all_other_vendor_modules_rechecked':False,'boot_verified':False,'rom_created':False}
+        (out/'dc-vibrator-result.json').write_text(json.dumps(status,indent=2))
+        assert not bad and all(match.values()),'Replacement not confirmed against rebuilt exports and prior Hunter CRCs'
+        PY_CRC
+        # Keep paired outputs together. Raw kernel and module only; never a boot/flashable image.
+        mkdir -p "$out/candidates"
+        cp arch/arm64/boot/Image "$out/candidates/Hunter-M14-Image.NOT-FLASHABLE"
+        cp "$module" "$out/candidates/dc_vibrator.ko"
+        (cd "$out/candidates"; sha256sum * > SHA256SUMS.txt)
+        echo 'MATCHED_REBUILT_KERNEL_MODULE_CANDIDATE; other modules and boot chain need recheck; not flashable.' > "$out/status.txt"
+    - name: Upload kernel diagnostics and raw paired candidate if gate passed
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R17-KERNEL-NOT-FLASHABLE
+        path: r17-kernel-report/
+        if-no-files-found: error
+        retention-days: 7
