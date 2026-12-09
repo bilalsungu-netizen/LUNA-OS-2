@@ -1,0 +1,205 @@
+name: LUNA Lite 8.5 R5 - original base AI and display source candidates
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  source-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - name: Prepare minimal M14-only source candidates (no ROM)
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$GITHUB_WORKSPACE/lite-r5-result"
+        work="$RUNNER_TEMP/lite-r5-source"
+        mkdir -p "$out" "$work"
+        printf '%s\n' 'SOURCE CANDIDATES ONLY. NOT FLASHABLE. Do not apply to any ROM yet.' > "$out/README.txt"
+        cat > "$work/r5.py" <<'PY_R5'
+        import difflib, hashlib, json, os, pathlib, re, subprocess, sys, tempfile, xml.etree.ElementTree as ET
+
+        COMMIT='26f16143e83cd30a490ad06bd952d469327dabed'
+        AI='recore/twentysix/Add-twentysix-Features.sh'
+        RRO='recore/_device_patches/rro/rro.sh'
+        BT='recore/bt-lib/Patch-Bluetooth-library.sh'
+        ARRAYS='objectives/m14x/overlay/values/arrays.xml'
+        INTS='objectives/m14x/overlay/values/integers.xml'
+        HASHES={AI:'2513d0419e578e7eba6e7e657ec79567d71e1376',RRO:'3f1745277751c54cc35ee95805e9cca2be4f39d8',BT:'28824090dea71563e6b7b7a4aa596078e5fba9dd',ARRAYS:'cf6a6378a6fac765e9c371b98b0d9fb8fa99ade3',INTS:'f25fb00a09da7c6f0afa43eea11f856c7555cf52'}
+        COND='[[ "${CODENAME:-}" == "m14x" && "${LUNA_LITE_PROFILE:-0}" == "1" ]]'
+        NOW=['FF "FRAMEWORK_SUPPORT_PERSONALIZED_DATA_CORE" "TRUE"','FF "FRAMEWORK_SUPPORT_SMART_SUGGESTIONS_WIDGET" "TRUE"','FF "FRAMEWORK_SUPPORT_STACK_WIDGET_AUTO_ROTATION" "TRUE"','ADD_FROM_FW "extra" "system" "priv-app/SamsungSmartSuggestions"','ADD_FROM_FW "extra" "system" "priv-app/Moments"','ADD_FROM_FW "extra" "system" "etc/sysconfig/moments.xml"']
+        SKETCH=['ADD_FROM_FW "extra" "system" "app/SketchBook"']
+
+        def guard_section(s, start, end, expected):
+            pat=r'(?m)^'+re.escape(start)+r'[^\n]*\n(.*?)^'+re.escape(end)+r'[^\n]*$'
+            m=list(re.finditer(pat,s,re.S|re.M)); assert len(m)==1, (start,len(m))
+            m=m[0]; body=m[1]
+            assert [x.strip() for x in body.splitlines() if x.strip()]==expected, start
+            wrapped='if ! '+COND+'; then\n'+''.join('    '+line if line.strip() else line for line in body.splitlines(keepends=True))+'fi\n\n'
+            return s[:m.start(1)]+wrapped+s[m.end(1):]
+
+        def ai_patch(s):
+            s=guard_section(s,'# Now Brief','# Environment adaptive display',NOW)
+            return guard_section(s,'# Sketchbook','# Enable AI support',SKETCH)
+
+        # Source candidate only: prioritize the already-stock-matching M14 display overlay,
+        # and prevent a successful build report if the expected framework overlay was skipped.
+        OLD_ORDER='''    "$SCRPATH/overlay" \\
+            "$OBJECTIVE/overlay" \\
+            "$RECOREUI/platform/$RECORE_CODENAME/overlay" \\
+            "$RECOREUI/platform/$CODENAME/overlay"; do'''
+        NEW_ORDER='''    "$SCRPATH/overlay" \\
+            "$OBJECTIVE/overlay" \\
+            "$RECOREUI/platform/$RECORE_CODENAME/overlay" \\
+            "$RECOREUI/platform/$CODENAME/overlay"; do'''
+        RRO_CHECK='''# M14 Lite: do not infer that a donor overlay was adapted from a rename alone.
+        # Keep other devices and the normal ReCoreUI path unchanged.
+        if '''+COND+'''; then
+            TARGET_OVERLAY="$OBJECTIVE/overlay"
+            if [[ ! -s "$TARGET_OVERLAY/values/arrays.xml" || ! -s "$TARGET_OVERLAY/values/integers.xml" ]]; then
+                ERROR_EXIT "M14 Lite: objective brightness resources missing"
+                return 1
+            fi
+            _LUNA_FRAMEWORK_COUNT=0
+            while IFS= read -r -d '' _LUNA_RRO; do
+                _LUNA_FRAMEWORK_COUNT=$((_LUNA_FRAMEWORK_COUNT + 1))
+            done < <(find "$OVERLAY_DIR" -maxdepth 1 -type f -name "framework-res*${SOURCE_PRODUCT_NAME}*.apk" -print0)
+            if [[ "$_LUNA_FRAMEWORK_COUNT" != 1 ]]; then
+                ERROR_EXIT "M14 Lite: expected one framework overlay for $SOURCE_PRODUCT_NAME; found $_LUNA_FRAMEWORK_COUNT"
+                return 1
+            fi
+            unset _LUNA_FRAMEWORK_COUNT _LUNA_RRO
+        fi
+
+        '''
+
+        def rro_patch(s):
+            marker='while IFS= read -r -d \'\' FILE; do\n'
+            assert s.count(marker)==1
+            s=s.replace(marker,RRO_CHECK+marker,1)
+            # Existing warnings remain unchanged outside the M14 Lite profile.
+            failures=['Failed to decompile $NAME','Decompiled directory not found for $NAME','Failed to rename $NAME -> $NEW_NAME','Failed to rename decompiled directory for $NEW_NAME','Failed to apply framework-res overlay','Failed to rebuild $NEW_NAME']
+            for msg in failures:
+                pattern=r'(?m)^(\s*)LOG_WARN "'+re.escape(msg)+r'"\n'
+                matches=list(re.finditer(pattern,s)); assert len(matches)==1,msg
+                m=matches[0]; indent=m.group(1)
+                extra=indent+'if '+COND+' && [[ "$NAME" == framework-res* ]]; then\n'+indent+'    ERROR_EXIT "M14 Lite: '+msg+'"\n'+indent+'    return 1\n'+indent+'fi\n'
+                s=s[:m.end()]+extra+s[m.end():]
+            # Catch an absent product overlay dir and the equal-source early exit as unverified.
+            for marker in ['    LOG_INFO "No product overlay directory found"\n','    LOG_INFO "Nothing to do: $SOURCE_PRODUCT_NAME == $TARGET_PRODUCT_NAME"\n']:
+                assert s.count(marker)==1
+                s=s.replace(marker,marker+'    if '+COND+'; then\n        ERROR_EXIT "M14 Lite: framework overlay adaptation not established"\n        return 1\n    fi\n',1)
+            return s
+
+        def blob(b): return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
+        def diff(path,a,b): return ''.join(difflib.unified_diff(a.splitlines(True),b.splitlines(True),'a/'+path,'b/'+path))
+
+        def syntax(s): subprocess.run(['bash','-n'],input=s,text=True,check=True)
+
+        def trace(s, device, lite):
+            stub='''FF() { printf 'FF:%s|%s\\n' "$1" "$2"; }
+        ADD_FROM_FW() { printf 'ADD:%s|%s|%s\\n' "$1" "$2" "$3"; }
+        GET_FF_VAL() { printf 'fixture-value'; }
+        GET_FEATURE() { return 1; }
+        SILENT() { printf 'SILENT:%s\\n' "$*"; }
+        BPROP() { printf 'BPROP:%s\\n' "$*"; }
+        '''
+            return subprocess.check_output(['bash','-eu','-c',stub+s],text=True,env={**os.environ,'CODENAME':device,'LUNA_LITE_PROFILE':lite}).splitlines()
+
+        def trace_checks(a,b):
+            old=trace(a,'m14x','1')
+            expected=old.copy()
+            for row in NOW+SKETCH:
+                vals=trace(row+'\n','m14x','1'); assert len(vals)==1 and expected.count(vals[0])==1
+                expected.remove(vals[0])
+            assert trace(b,'m14x','1')==expected
+            assert trace(a,'m14x','0')==trace(b,'m14x','0')
+            assert trace(a,'a14x','1')==trace(b,'a14x','1')
+            return {'m14_lite_only_seven_calls_skipped':True,'m14_default_unchanged':True,'other_device_unchanged':True}
+
+        def gate_test():
+            with tempfile.TemporaryDirectory() as d:
+                p=pathlib.Path(d); (p/'obj/overlay/values').mkdir(parents=True); (p/'overlays').mkdir()
+                for n in ('arrays.xml','integers.xml'): (p/'obj/overlay/values'/n).write_text('<resources/>')
+                env={**os.environ,'OBJECTIVE':str(p/'obj'),'OVERLAY_DIR':str(p/'overlays'),'SOURCE_PRODUCT_NAME':'donor','CODENAME':'m14x','LUNA_LITE_PROFILE':'1'}
+                def run(): return subprocess.run(['bash','-c','ERROR_EXIT() { echo "$*" >&2; }; gate() {\n'+RRO_CHECK+'\n}; gate'],env=env,capture_output=True).returncode
+                assert run()==1
+                f=p/'overlays/framework-res__donor__auto_generated_rro_product.apk'; f.touch(); assert run()==0
+                (p/'overlays/framework-res__donor__second.apk').touch(); assert run()==1
+                (p/'overlays/framework-res__donor__second.apk').unlink(); (p/'obj/overlay/values/arrays.xml').unlink(); assert run()==1
+                env['LUNA_LITE_PROFILE']='0'; assert run()==0
+            return {'missing_framework_blocked':True,'one_framework_allowed':True,'ambiguous_framework_blocked':True,'missing_resources_blocked':True,'normal_profile_unchanged':True}
+
+        if __name__=='__main__':
+            if sys.argv[1]=='--selftest':
+                a='# Now Brief\n'+'\n'.join(NOW)+'\n\n# Environment adaptive display\nADD_FROM_FW "extra" "system" "priv-app/EnvironmentAdaptiveDisplay"\n\n# Sketchbook\n'+'\n'.join(SKETCH)+'\n\n# Enable AI support\nFF "COMMON_SUPPORT_NATIVE_AI" "TRUE"\n'
+                b=ai_patch(a); syntax(b); print(json.dumps({'fixture_ai':trace_checks(a,b),'fixture_rro_gate':gate_test()},indent=2)); sys.exit(0)
+            root,out=map(pathlib.Path,sys.argv[1:3]); out.mkdir(parents=True,exist_ok=True)
+            for path,sha in HASHES.items(): assert blob((root/path).read_bytes())==sha,'Source blob mismatch: '+path
+            a=(root/AI).read_text(); b=ai_patch(a); syntax(a); syntax(b)
+            r=(root/RRO).read_text(); t=rro_patch(r); syntax(r); syntax(t)
+            tests={**trace_checks(a,b),**gate_test(),'pinned_source_blobs_verified':True,'shell_syntax_verified':True}
+            arrays={e.get('name'):[int(i.text) for i in e] for e in ET.parse(root/ARRAYS).getroot() if e.tag=='integer-array'}
+            integers={e.get('name'):int(e.text) for e in ET.parse(root/INTS).getroot() if e.tag=='integer'}
+            assert arrays['config_autoBrightnessLcdBacklightValues']==[7,34,50,70,73,75,78,81,85,95,108,129,194,255,306]
+            assert arrays['config_autoBrightnessLevels']==[8,15,30,50,70,100,200,300,500,700,1000,2000,3000,4000]
+            assert integers['config_autoBrightnessHbmAmbientLux']==3000 and integers['config_screenBrightnessExtendedMaximum']==306
+            assert integers['config_screenBrightnessSettingMinimum']==1
+            # No source checkout is changed here; output two reviewable unified diffs.
+            (out/'R5-optional-ai.patch').write_text(diff(AI,a,b))
+            (out/'R5-display-overlay-gate.patch').write_text(diff(RRO,r,t))
+            (out/'R5-tests.json').write_text(json.dumps(tests,indent=2)+'\n')
+            (out/'R5-decision.json').write_text(json.dumps({'source_commit':COMMIT,'rom_built':False,'flashable':False,'profile_activation':'Future build only: LUNA_LITE_PROFILE=1 and CODENAME=m14x','bluetooth_source_changed':False,'nfc_source_changed':False,'kernel_changed':False,'ssrm_fixed':False,'rootless_verified':False,'display_fixed':False,'performance_verified':False,'charge_policy_changed':False,'ai_candidate':'skip seven extra imports/flags (Now Brief and SketchBook); do not remove donor packages or change phone/audio/Wi-Fi/animation files','rro_candidate':'use objective overlay and block silent failure; not runtime validation','stock_overlay_reference':{'arrays':arrays,'integers':integers},'ssrm_blocker':'R2 stock XML and donor opaque assets differ; need actual assembled SDHMS and logs; no limits changed','rootless_blocker':'R2 dc_vibrator symbol CRC mismatches; do not use candidate boot','original_source_blobs':HASHES},indent=2)+'\n')
+            print('R5 source candidates and tests generated. No ROM or firmware image.')
+        PY_R5
+        python3 "$work/r5.py" --selftest | tee "$out/local-fixtures.json"
+        commit=26f16143e83cd30a490ad06bd952d469327dabed
+        base="https://raw.githubusercontent.com/KrrishJaat/ReCoreUI/$commit"
+        mkdir -p "$work/upstream"
+        for path in \
+          recore/twentysix/Add-twentysix-Features.sh \
+          recore/_device_patches/rro/rro.sh \
+          recore/bt-lib/Patch-Bluetooth-library.sh \
+          objectives/m14x/overlay/values/arrays.xml \
+          objectives/m14x/overlay/values/integers.xml; do
+            mkdir -p "$work/upstream/$(dirname "$path")"
+            curl --fail --location --retry 3 --connect-timeout 20 --max-time 120 "$base/$path" -o "$work/upstream/$path"
+        done
+        cat > "$out/ENGINE-LICENSE.txt" <<'ENGINE_LICENSE'
+        MIT License
+
+        Copyright (c) 2026 Krrish Jaat
+
+        Permission is hereby granted, free of charge, to any person obtaining a copy
+        of this software and associated documentation files (the "Software"), to deal
+        in the Software without restriction, including without limitation the rights
+        to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        copies of the Software, and to permit persons to whom the Software is
+        furnished to do so, subject to the following conditions:
+
+        The above copyright notice and this permission notice shall be included in all
+        copies or substantial portions of the Software.
+
+        THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+        IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+        FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+        AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+        LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+        OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+        SOFTWARE.
+        ENGINE_LICENSE
+        python3 "$work/r5.py" "$work/upstream" "$out"
+        # Confirm the generated diffs apply to the pinned originals, not a modified R4 tree.
+        for patch in "$out/R5-optional-ai.patch" "$out/R5-display-overlay-gate.patch"; do
+          git -C "$work/upstream" apply --check "$patch"
+        done
+        cp "$work/r5.py" "$out/patch_generator.py"
+        printf '%s\n' 'PINNED SOURCE CANDIDATES GENERATED; no firmware downloaded, no kernel built, no ROM created. Runtime fixes unverified.' > "$out/status.txt"
+    - name: Upload source-only result
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: LUNA-LITE85-R5-AI-DISPLAY-NOT-FLASHABLE
+        path: lite-r5-result/
+        retention-days: 3
+        if-no-files-found: warn
