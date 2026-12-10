@@ -1,0 +1,59 @@
+name: Revamp M14 - exact kernel identity
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  identify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch exact original Revamp boot image
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p kernel-identity
+          curl -fL --retry 3 --max-time 180 -o boot.img 'https://raw.githubusercontent.com/KrrishJaat/ReCoreUI/26f16143e83cd30a490ad06bd952d469327dabed/platform/m14x/img/boot.img'
+          echo '3317ca251dbf36ced882b53bb2e948a638f1ab699e0d7a37889a55742fe3d9f5  boot.img' | sha256sum -c -
+          test "$(stat -c %s boot.img)" = 49278976
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lz4 zstd
+      - name: Read kernel version and embedded config
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib,struct,gzip,re,hashlib,json,subprocess,lzma
+          p=pathlib.Path('kernel-identity'); b=pathlib.Path('boot.img').read_bytes()
+          assert b[:8]==b'ANDROID!', 'Not Android boot image'
+          size,ramdisk=struct.unpack_from('<II',b,8); version=struct.unpack_from('<I',b,40)[0]
+          assert version in (3,4) and 0<size<=len(b)-4096
+          k=b[4096:4096+size]; raw=k; compression='raw'
+          if k.startswith(b'\x1f\x8b'):
+              import zlib
+              raw=zlib.decompress(k,31); compression='gzip'
+          elif k.startswith((b'\x02\x21\x4c\x18',b'\x04\x22\x4d\x18')):
+              raw=subprocess.run(['lz4','-dc'],input=k,stdout=subprocess.PIPE,check=True).stdout; compression='lz4'
+          elif k.startswith(b'\x28\xb5\x2f\xfd'):
+              raw=subprocess.run(['zstd','-dc'],input=k,stdout=subprocess.PIPE,check=True).stdout; compression='zstd'
+          elif k.startswith(b'\xfd7zXZ\x00'):
+              raw=lzma.decompress(k); compression='xz'
+          versions=[x.decode('ascii','replace') for x in re.findall(rb'Linux version [\x20-\x7e]{8,400}',raw)]
+          start=raw.find(b'IKCFG_ST'); end=raw.find(b'IKCFG_ED',start+8) if start>=0 else -1
+          cfg=None
+          if start>=0 and end>start:
+              cfg=gzip.decompress(raw[start+8:end]).decode('utf-8'); (p/'original-kernel.config').write_text(cfg)
+          options=[x for x in (cfg or '').splitlines() if re.search(r'KSU|KERNELSU|SUSFS|SUKISU|APATCH|LOCALVERSION|MODVERSIONS|MODULE_SIG|IKCONFIG|SECURITY_SELINUX',x)]
+          markers={x:raw.lower().count(x.encode()) for x in ('kernelsu','ksu_next','susfs','magisk','apatch','sukisu')}
+          result={'boot_sha256':hashlib.sha256(b).hexdigest(),'boot_header':version,'kernel_size':size,'ramdisk_size':ramdisk,'kernel_compression':compression,'kernel_sha256':hashlib.sha256(raw).hexdigest(),'linux_version':versions,'embedded_config_found':cfg is not None,'config_options':options,'root_string_counts_not_proof':markers,'exact_source_commit_proven':False,'flashable':False}
+          (p/'identity.json').write_text(json.dumps(result,indent=2)); print(json.dumps(result,indent=2))
+          assert versions,'Linux version unavailable'
+          PY
+      - name: Upload small identity result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: REVAMP-EXACT-KERNEL-IDENTITY
+          path: kernel-identity/
+          if-no-files-found: warn
+          retention-days: 3
