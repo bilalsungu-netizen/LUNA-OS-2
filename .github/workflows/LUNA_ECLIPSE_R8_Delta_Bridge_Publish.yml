@@ -1,0 +1,704 @@
+name: LUNA R8 Delta - Update Center 2.2.4 and capped OTA publication
+on:
+  workflow_dispatch:
+    inputs:
+      r8_run_id:
+        description: Successful R8 sunlight delta workflow run ID
+        type: string
+        required: true
+      mode:
+        description: Build bridge only, publish download preview, or explicitly enable first OTA test
+        type: choice
+        options:
+          - bridge_only
+          - download_only
+          - first_ota_test
+        default: bridge_only
+      direct_delta_url:
+        description: Optional public direct HTTPS delta URL; blank uses GoFile owner API for runner download
+        type: string
+        required: false
+        default: ''
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: luna-r8-delta-publish
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Download exact R8 delta report from selected run
+        uses: actions/download-artifact@v4
+        with:
+          name: LUNA-ECLIPSE-R8-OTA-CANDIDATE-RESULT
+          run-id: ${{ inputs.r8_run_id }}
+          github-token: ${{ github.token }}
+          path: r8-result
+      - name: Verify R8 reports before compiling bridge
+        run: |
+          python3 - <<'PY_REPORT'
+          import json,re
+          from pathlib import Path
+          p=Path('r8-result');d=json.loads((p/'r8-delta-report.json').read_text());r=json.loads((p/'r8-ota-report.json').read_text());u=json.loads((p/'luna9-updater/updater-build.json').read_text())
+          assert d['status']=='SIGNED_DELTA_CANDIDATE_NOT_DEVICE_TESTED' and d['source_verified'] and d['target_reconstructed']
+          assert d['from_build']==r['from_build']=='A17-R590' and d['to_build']==r['to_build']=='A17-R592' and d['sequence']==r['sequence']==592
+          assert d['source_super_sha256']==r['source_super_sha256']=='86c1e91ae04bd20ff53cc6bf4721922b5123aefe3668dfea364099066a5e32ba' and d['target_super_sha256']==r['target_super_sha256']
+          assert d['file']=='LUNA_ECLIPSE_R6_to_R8_DELTA.zip' and 0<d['bytes']<r['bytes'] and re.fullmatch('[0-9a-f]{64}',d['sha256'])
+          assert u['build']=='A17-R592' and u['sequence']==592 and u['version_code']==235 and re.fullmatch('[0-9a-f]{64}',u['apk_sha256'])
+          print('Exact R8 report and delta identity accepted; runtime unverified')
+          PY_REPORT
+      - name: Build and sign R6-compatible APK only
+        env:
+          LUNA_UPDATER_KEYSTORE_B64: ${{ secrets.LUNA_UPDATER_KEYSTORE_B64 }}
+          LUNA_UPDATER_KEY_PASSWORD: ${{ secrets.LUNA_UPDATER_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${LUNA_UPDATER_KEYSTORE_B64:?Existing signing keystore required}"
+          : "${LUNA_UPDATER_KEY_PASSWORD:?Existing signing password required}"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          mkdir -p res/drawable generated classes dex "$GITHUB_WORKSPACE/result"
+          printf '%s' "$LUNA_UPDATER_KEYSTORE_B64" | base64 -d > updater.p12
+          keytool -exportcert -keystore updater.p12 -storepass:env LUNA_UPDATER_KEY_PASSWORD -alias luna-updater > cert.der
+          test "$(sha256sum cert.der | cut -d ' ' -f 1)" = d66b96545a7920daac6b2217c7caef28e8704345841007aff7194abd09f9d6ae
+          openssl x509 -inform DER -in cert.der -pubkey -noout | openssl pkey -pubin -outform DER > feed.der
+          test "$(sha256sum feed.der | cut -d ' ' -f 1)" = 46dfddec8b0b968cf19d854718ff6dcc60e3d3dbca8a264a8aab20cbc13cb573
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          jar="$sdk/platforms/android-36/android.jar"
+          bt="$sdk/build-tools/36.0.0"
+          if [[ ! -f "$jar" || ! -x "$bt/aapt2" || ! -x "$bt/d8" || ! -x "$bt/apksigner" || ! -x "$bt/zipalign" ]]; then
+            manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+            if [[ ! -x "$manager" ]]; then manager=$(command -v sdkmanager); fi
+            "$manager" --sdk_root="$sdk" --install 'platforms;android-36' 'build-tools;36.0.0'
+          fi
+          cat > MainActivity.java <<'JAVA_R7'
+          package org.lunaos.m14.updater;
+          import android.app.*;
+          import android.os.*;
+          import android.content.*;
+          import android.graphics.Color;
+          import android.view.*;
+          import android.widget.*;
+          import android.util.Base64;
+          import android.system.Os;
+          import android.system.OsConstants;
+          import android.system.ErrnoException;
+          import android.system.StructStat;
+          import org.json.JSONObject;
+          import java.io.*;
+          import java.net.*;
+          import java.security.*;
+          import java.security.spec.X509EncodedKeySpec;
+          
+          public final class MainActivity extends Activity {
+            private static final String VERSION="2.0.0", PUB="MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAxFKUDcMq3oCB+wD3ZMBAgE/5bya1ewph1lKGqSnr6yxpCwI6nXoBobJNh8GyQTOoc6UoVwYYlE9dd2JX3vik1DhSvAuFwzwLeiixvenHHcasuFZhBC8l55kmbBLNeCWgX7o3o1M1EuR29UjQyH5LRBX9ekJz+cKiPZKU5LiSiETj5J+jVH7R/MXPYy+go9EprqSoV+jW08XXExd7sVDxjrTssKtTn5fJRXr6QRlJHubpQhB19EWc7A9JyWH10HxGvz1Aur/LORLMek2Z4Vbn+4GOAjF1vnXSa7j/596zeFMNNRGLcFWQx1DGMW0L8MSRASCh5yxNr9WjJx26H06qj5LeIUMua2KRqKK9qM5sZ57yF6siIAJTN0zEqUaez4pIVhOFp1Kcb1+57DN3Yu9nbA9Yima2SPKtf+0b2sIHjidPaXRIjelWuuZa0AGU79R7cBDnC0zdVnxc0h2GnHYrcGX2BP1veFmqanfTttwuFkFfTrK1AjDbU+WsPazG6PUZAgMBAAE=";
+            private static String BUILD="UNKNOWN";
+            private static int SEQUENCE=-1;
+            private static final String PROBE_B64="UEsDBBQAAAAAAAAAh10Un6ISCwEAAAsBAAApAAAATUVUQS1JTkYvY29tL2dvb2dsZS9hbmRyb2lkL3VwZGF0ZS1iaW5hcnkjIS9zeXN0ZW0vYmluL3NoCiMgTFVOQSBSNTYgcHJvYmU6IG91dHB1dCBvbmx5LiBObyBmaWxlc3lzdGVtIG9yIHBhcnRpdGlvbiBtb2RpZmljYXRpb24uCmNhc2UgIiQyIiBpbiAnJ3wqWyEwLTldKikgZXhpdCAyOzsgZXNhYwpwcmludGYgJ3VpX3ByaW50IExVTkFfUjU2X1JFQ09WRVJZX1BST0JFX09LXG51aV9wcmludFxuJyA+ICIvcHJvYy9zZWxmL2ZkLyQyIiB8fCBleGl0IDMKcHJpbnRmICclc1xuJyAnTFVOQV9SNTZfUkVDT1ZFUllfUFJPQkVfT0snCmV4aXQgMApQSwMEFAAAAAAAAACHXUYcxGIZAAAAGQAAACoAAABNRVRBLUlORi9jb20vZ29vZ2xlL2FuZHJvaWQvdXBkYXRlci1zY3JpcHQjIExVTkEgb3V0cHV0LW9ubHkgcHJvYmUKUEsBAhQDFAAAAAAAAACHXRSfohILAQAACwEAACkAAAAAAAAAAAAAAO2BAAAAAE1FVEEtSU5GL2NvbS9nb29nbGUvYW5kcm9pZC91cGRhdGUtYmluYXJ5UEsBAhQDFAAAAAAAAACHXUYcxGIZAAAAGQAAACoAAAAAAAAAAAAAAKSBUgEAAE1FVEEtSU5GL2NvbS9nb29nbGUvYW5kcm9pZC91cGRhdGVyLXNjcmlwdFBLBQYAAAAAAgACAK8AAACzAQAACwZMVU5BIE9UQQAwggX4BgkqhkiG9w0BBwKgggXpMIIF5QIBATENMAsGCWCGSAFlAwQCATALBgkqhkiG9w0BBwGgggPpMIID5TCCAk2gAwIBAgIIAlKVfy2mwP4wDQYJKoZIhvcNAQEMBQAwIDEeMBwGA1UEAxMVTFVOQSBPUyBVcGRhdGUgQ2VudGVyMCAXDTI2MTEyOTExMzIyMVoYDzIwNTQwNDE2MTEzMjIxWjAgMR4wHAYDVQQDExVMVU5BIE9TIFVwZGF0ZSBDZW50ZXIwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQDEUpQNwyregIH7APdkwECAT/lvJrV7CmHWUoapKevrLGkLAjqdegGhsk2HwbJBM6hzpShXBhiUT113Ylfe+KTUOFK8C4XDPAt6KLG96ccdxqy4VmEELyXnmSZsEs14JaBfujejUzUS5Hb1SNDIfktEFf16QnP5wqI9kpTkuJKIROPkn6NUftH8xc9jL6Cj0SmupKhX6NbTxdcTF3uxUPGOtOywq1Ofl8lFevpBGUke5ulCEHX0RZzsD0nJYfXQfEa/PUC6v8s5Esx6TZnhVuf7gY4CMXW+ddJruP/n3rN4Uw01EYtwVZDHUMYxbQvwxJEBIKHnLE2v1aMnHbofTqqPkt4hQy5rYpGoor2ozmxnnvIXqyIgAlM3TMSpRp7PikhWE4WnUpxvX7nsM3di72dsD1iKZrZI8q1/7RvawgeOJ09pdEiN6Va65lrQAZTv1HtwEOcLTN1WfFzSHYacditwZfYE/W94Wapqd9O23C4WQV9OsrUCMNtT5aw9rMbo9RkCAwEAAaMhMB8wHQYDVR0OBBYEFLzvVAsVQ0Lq3Sn95TxRI79BCg85MA0GCSqGSIb3DQEBDAUAA4IBgQA0h5tw6ZJY60VkPR70Vpl3PU1FSzdcr3x1EUigfoGYNFNus8H+E7dYsFDCweNl7ZOegv5WncqvwP8f0hwEd2G8JGKNvu7iW+GVL9Ykxtgil5NReXo0o1VQJ3AXrM/dbOAxXEWJMs9IKT7XvpFXNmCtdRwaP/dZUQMHyYHR/XnhClXNZYXC/YsJhC7D4j8LLCa98/YMu1ZaH1v+7Qh1JzzQPRJ3l4tZ7F26BrJ3QBXAdfTG/pDzB59e1BHrr5eMUHab+U6IVo8d5rdetvEFSYAjn8HQbiiqFKLj1TTmdJ+vjyY1lGpmbCroWy9kTq86wVun3XW0lu5vfpZirUqxTlWFdZc5ThNlJmX2nTWTg49vIvwhyu5SrVwbQ3+zkBQ4xMlSEEXhLZiLHYtHPX5n1VJm3Aog9jHdPnjASCnLR7uNHaHdpRc3RQyC6XKAfWylLEJnRpoiaXt8KoKMDLY93deNAzRdkfKlU6lk3LZX2lTZtlsr64xG5Rmzt3STndjEprkxggHVMIIB0QIBATAsMCAxHjAcBgNVBAMTFUxVTkEgT1MgVXBkYXRlIENlbnRlcgIIAlKVfy2mwP4wCwYJYIZIAWUDBAIBMA0GCSqGSIb3DQEBAQUABIIBgHimSNijS2LMqWdYyHkEn58c3R9gKFK6s/zKZRa2IIJhooTKE1P/y3APlwrXbplboBqdiatUNh9jQoVCeTCSLKXZm2deksArgipoZ+sL07tXNxPGFYZLxXBTsWuMgOmbWaYIwhySiUIZrKaCo4BrYVzy0L08K8Ps/hd83pFuoLNksymVlBDqmmc1tthLo3OFfg1wHol/zqEYWSIWHP7xkPDmHG+6Tq2FKFLmwCWFpvcn2W9Ynjx1Lix4F4UEVOnM7oyD4l8mPHR+euaRHQcABHkkv26+w5m8114cRLLWzV30vAtrVPCQhg7rMTIMuE/pAMY5LHLVGp8aMwgks6SV6QWfN2Qu5BiXeJcHV+PaIwBbmNZ66aFs9QMiHy3j6WWmpVCJTsFSQifJZmGnSh7LkGFFe/7iPnWXu3R6eHQFmcF/Kg8zvgrufufl6JprFNEo9gZhGaDfyoWyHQW6hJnH4m0oEiNwipPipGzNdg9OHHfmWRhWFDv6o9zhK3Yaz9wXyQIG//8LBg==", PROBE_SHA="0b6b4ade26876ce43f78a484b729c2d9f08746bde94cc857f5ba0a2eb1017c74";
+            private Button orsTest, appUpdate, onlineUpdate, remoteProbe;
+            private static final String PROBE_FEED="https://github.com/bilalsungu-netizen/LUNA-OS-2/releases/download/ota-m14x-probe-r584r4/recovery-probe.zip";
+            private static final boolean NEW_DESIGN=true;
+            private static final String APP_VERSION="2.2.4";
+            private static final String APP_FEED="https://github.com/bilalsungu-netizen/LUNA-OS-2/releases/download/updater-m14x/LunaUpdater.apk";
+            private static final String SIGNER="d66b96545a7920daac6b2217c7caef28e8704345841007aff7194abd09f9d6ae";
+            private static final long APP_LIMIT=8L*1024*1024;
+            private boolean night;
+            private ProgressBar progress;
+            private long progressAt=0;
+            private int bg,surface,ink,muted,accent,secondary;
+            private Button probeCache,probeData,approveProbe,install;
+            private static final boolean ORS_TEST_ONLY=false;
+            private static final String OTA_CERT="MIID5TCCAk2gAwIBAgIIAlKVfy2mwP4wDQYJKoZIhvcNAQEMBQAwIDEeMBwGA1UEAxMVTFVOQSBPUyBVcGRhdGUgQ2VudGVyMCAXDTI2MTEyOTExMzIyMVoYDzIwNTQwNDE2MTEzMjIxWjAgMR4wHAYDVQQDExVMVU5BIE9TIFVwZGF0ZSBDZW50ZXIwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQDEUpQNwyregIH7APdkwECAT/lvJrV7CmHWUoapKevrLGkLAjqdegGhsk2HwbJBM6hzpShXBhiUT113Ylfe+KTUOFK8C4XDPAt6KLG96ccdxqy4VmEELyXnmSZsEs14JaBfujejUzUS5Hb1SNDIfktEFf16QnP5wqI9kpTkuJKIROPkn6NUftH8xc9jL6Cj0SmupKhX6NbTxdcTF3uxUPGOtOywq1Ofl8lFevpBGUke5ulCEHX0RZzsD0nJYfXQfEa/PUC6v8s5Esx6TZnhVuf7gY4CMXW+ddJruP/n3rN4Uw01EYtwVZDHUMYxbQvwxJEBIKHnLE2v1aMnHbofTqqPkt4hQy5rYpGoor2ozmxnnvIXqyIgAlM3TMSpRp7PikhWE4WnUpxvX7nsM3di72dsD1iKZrZI8q1/7RvawgeOJ09pdEiN6Va65lrQAZTv1HtwEOcLTN1WfFzSHYacditwZfYE/W94Wapqd9O23C4WQV9OsrUCMNtT5aw9rMbo9RkCAwEAAaMhMB8wHQYDVR0OBBYEFLzvVAsVQ0Lq3Sn95TxRI79BCg85MA0GCSqGSIb3DQEBDAUAA4IBgQA0h5tw6ZJY60VkPR70Vpl3PU1FSzdcr3x1EUigfoGYNFNus8H+E7dYsFDCweNl7ZOegv5WncqvwP8f0hwEd2G8JGKNvu7iW+GVL9Ykxtgil5NReXo0o1VQJ3AXrM/dbOAxXEWJMs9IKT7XvpFXNmCtdRwaP/dZUQMHyYHR/XnhClXNZYXC/YsJhC7D4j8LLCa98/YMu1ZaH1v+7Qh1JzzQPRJ3l4tZ7F26BrJ3QBXAdfTG/pDzB59e1BHrr5eMUHab+U6IVo8d5rdetvEFSYAjn8HQbiiqFKLj1TTmdJ+vjyY1lGpmbCroWy9kTq86wVun3XW0lu5vfpZirUqxTlWFdZc5ThNlJmX2nTWTg49vIvwhyu5SrVwbQ3+zkBQ4xMlSEEXhLZiLHYtHPX5n1VJm3Aog9jHdPnjASCnLR7uNHaHdpRc3RQyC6XKAfWylLEJnRpoiaXt8KoKMDLY93deNAzRdkfKlU6lk3LZX2lTZtlsr64xG5Rmzt3STndjEprk=";
+            private TextView status,details; private Button check,download,remove;
+            private JSONObject release; private byte[] signedPayload,signedSignature;
+            private boolean busy=false; private File downloaded; private Button export;
+            private static final String FEED="https://github.com/bilalsungu-netizen/LUNA-OS-2/releases/download/ota-m14x-eclipse/release.json";
+            private interface Job {void run() throws Exception;}
+            @Override public void onCreate(Bundle state){
+              String theme=getSharedPreferences("luna_ui",MODE_PRIVATE).getString("theme","system");
+              night="dark".equals(theme)||("system".equals(theme)&&(getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES);
+              setTheme(night?android.R.style.Theme_Material_NoActionBar:android.R.style.Theme_Material_Light_NoActionBar);
+              super.onCreate(state);
+              identifySystemBuild();
+              activeUi=new java.lang.ref.WeakReference<>(this);
+              bg=night?0xff080d17:0xffedf2f9;surface=night?0xff151f30:0xffffffff;ink=night?0xfff2f6ff:0xff14243c;muted=night?0xffa9bbd4:0xff536781;accent=night?0xffa5caff:0xff235cc4;secondary=night?0xff223451:0xffe5efff;
+              ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setClipToPadding(false);scroll.setBackgroundColor(bg);scroll.setVerticalScrollBarEnabled(false);
+              LinearLayout root=new LinearLayout(this);root.setOrientation(1);root.setPadding(dp(16),dp(14),dp(16),dp(24));scroll.addView(root);
+              root.setOnApplyWindowInsetsListener((v,in)->{android.graphics.Insets a=in.getInsets(WindowInsets.Type.systemBars());v.setPadding(dp(16)+a.left,dp(14)+a.top,dp(16)+a.right,dp(24)+a.bottom);return in;});
+              getWindow().setStatusBarColor(bg);getWindow().setNavigationBarColor(bg);getWindow().getDecorView().setSystemUiVisibility(night?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+              setContentView(scroll);
+              LinearLayout top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);root.addView(top);
+              TextView title=label("Yazılım güncellemesi",25);title.setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);top.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+              TextView more=label("⋮",28);more.setGravity(Gravity.CENTER);more.setContentDescription("Güncelleme ayarları");top.addView(more,new LinearLayout.LayoutParams(dp(44),dp(48)));more.setOnClickListener(v->showUiSettings());
+              LinearLayout hero=section(root);hero.setPadding(dp(16),dp(20),dp(16),dp(20));hero.setBackground(new MoonBanner());
+              LinearLayout brand=new LinearLayout(this);brand.setGravity(Gravity.CENTER_VERTICAL);hero.addView(brand);
+              ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.luna_icon);logo.setContentDescription("LUNA OS");brand.addView(logo,new LinearLayout.LayoutParams(dp(80),dp(80)));
+              LinearLayout words=new LinearLayout(this);words.setOrientation(1);words.setPadding(dp(12),0,0,0);brand.addView(words,new LinearLayout.LayoutParams(0,-2,1));
+              TextView version=label("LUNA OS 2.0",25);version.setPadding(0,0,0,0);version.setTextColor(0xffffffff);version.setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);words.addView(version);
+              TextView sub=label("One UI 9.0 · Android 17",13);sub.setTextColor(0xffd3e3ff);sub.setPadding(0,dp(3),0,dp(5));words.addView(sub);
+              TextView appVersion=label("Update Center "+APP_VERSION,12);appVersion.setTextColor(0xffdceaff);appVersion.setPadding(dp(9),dp(4),dp(9),dp(4));appVersion.setBackground(shape(0xff334a70,18));words.addView(appVersion,new LinearLayout.LayoutParams(-2,-2));
+              LinearLayout device=section(root);device.setPadding(dp(12),dp(5),dp(12),dp(5));
+              infoRow(device,"↻","Sistem durumu",systemReady()?"Recovery yetkileri mevcut":"Recovery yetkileri eksik",null);
+              line(device);infoRow(device,"▯","Cihaz",android.os.Build.MODEL,null);
+              line(device);infoRow(device,"▱","Güncelleme kanalı","ECLIPSE · İmzalı ORS OTA",null);
+              LinearLayout health=section(root);health.setPadding(dp(12),dp(9),dp(12),dp(9));
+              BatteryManager bm=(BatteryManager)getSystemService(BATTERY_SERVICE);int battery=bm==null?-1:bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+              infoRow(health,"ⓘ","Güvenlik, pil ve depolama","Pil: "+(battery>=0&&battery<=100?"%"+battery:"Bilinmiyor")+" · Boş alan: "+String.format(java.util.Locale.getDefault(),"%.1f GB",getFilesDir().getUsableSpace()/1000000000.0),null);
+              check=button(root,"Güncellemeleri kontrol et");check.setTextColor(0xffffffff);check.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x44ffffff),primaryShape(),null));
+              check.setOnClickListener(v->{release=null;signedPayload=null;signedSignature=null;job("Güncelleme denetleniyor…",()->loadRelease(FEED));});
+              status=label("İmzalı ROM güncellemesi bekleniyor.",13);root.addView(status);
+              progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);progress.setVisibility(View.GONE);root.addView(progress,new LinearLayout.LayoutParams(-1,dp(8)));
+              details=label("İmzalı ROM yayınları kontrol edilebilir.",13);root.addView(details);
+              LinearLayout menu=section(root);menu.setPadding(dp(12),dp(3),dp(12),dp(3));
+              infoRow(menu,"↺","Güncelleme geçmişi",null,()->{SharedPreferences prefs=getSharedPreferences(INSTALL_PREF,MODE_PRIVATE);new AlertDialog.Builder(this).setTitle("Güncelleme geçmişi").setMessage("Yüklü sürüm: "+APP_VERSION+"\nSon uygulama kurulum kaydı: "+prefs.getString("message","Kayıt yok")+"\nROM kurulum geçmişi henüz izlenmiyor.").setPositiveButton("Kapat",null).show();});line(menu);
+              infoRow(menu,"✦","Sürüm yenilikleri",null,()->new AlertDialog.Builder(this).setTitle("Update Center "+APP_VERSION).setMessage("Yeni LUNA ana ekranı, temalar ve ayrı güncelleme menüleri. İmzalı APK ve yazmasız OTA testi korunur. İmzalı ROM OTA kurulumu etkin.").setPositiveButton("Kapat",null).show());line(menu);
+              infoRow(menu,"⚙","Güncelleme ayarları",null,()->showUiSettings());line(menu);
+              infoRow(menu,"↓","Yerel güncelleme seç",null,()->{if(!busy)new AlertDialog.Builder(this).setTitle("Yerel güncelleme").setMessage("İmzalı LUNA Update Center APK dosyası seçilebilir. Yerel ROM ZIP kurulumu henüz desteklenmiyor.").setNegativeButton("Vazgeç",null).setPositiveButton("APK seç",(d,w)->chooseAppUpdate()).show();});line(menu);
+              LinearLayout recovery= new LinearLayout(this);recovery.setOrientation(1);recovery.setVisibility(View.GONE);
+              infoRow(menu,"◇","Kurtarma ve güvenlik",null,()->togglePanel(recovery,scroll));line(menu);
+              LinearLayout apps=new LinearLayout(this);apps.setOrientation(1);apps.setVisibility(View.GONE);
+              infoRow(menu,"↑","Update Center güncellemesi",null,()->togglePanel(apps,scroll));line(menu);
+              LinearLayout sys=new LinearLayout(this);sys.setOrientation(1);sys.setVisibility(View.GONE);
+              infoRow(menu,"▤","ROM paketleri",null,()->togglePanel(sys,scroll));
+              panel(root,apps,"Uygulama güncellemesi");
+              appUpdate=button(apps,"Yerel APK seç");appUpdate.setOnClickListener(v->chooseAppUpdate());
+              onlineUpdate=button(apps,"İnternetten APK güncellemesi ara");onlineUpdate.setOnClickListener(v->job("Uygulama güncellemesi aranıyor…",()->prepareAppUpdate(null)));
+              panel(root,sys,"ROM paketleri");
+              download=button(sys,"Paketi indir ve doğrula");download.setOnClickListener(v->job("Paket indiriliyor…",()->fetchRelease()));
+              remove=button(sys,"İndirilen paketi sil");remove.setOnClickListener(v->job("Paket temizleniyor…",()->{for(String name:new String[]{"luna-download.partial","luna-update.zip"}){File f=new File(getFilesDir(),name);need(!f.exists()||f.delete(),"Dosya silinemedi");}downloaded=null;say("İndirilen paket temizlendi.");}));
+              export=button(sys,"Doğrulanan ZIP dosyasını dışa aktar");export.setOnClickListener(v->{Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT);i.setType("application/zip");i.addCategory(Intent.CATEGORY_OPENABLE);i.putExtra(Intent.EXTRA_TITLE,"LUNA-A17-update.zip");startActivityForResult(i,91);});
+              install=button(sys,"Güncellemeyi indir ve otomatik kur");install.setOnClickListener(v->confirmInstall());
+              localR7=button(sys,"R8 Delta ZIP seç ve kur");localR7.setOnClickListener(v->selectR7());
+              panel(root,recovery,"Kurtarma ve güvenlik");
+              TextView diagnostic=label("OTA yetkileri: "+(systemReady()?"HAZIR":"EKSİK")+"\nAPK: "+getApplicationInfo().sourceDir+"\nSistem: "+((getApplicationInfo().flags&android.content.pm.ApplicationInfo.FLAG_SYSTEM)!=0)+"\nRECOVERY: "+(checkSelfPermission("android.permission.RECOVERY")==0)+" · REBOOT: "+(checkSelfPermission("android.permission.REBOOT")==0)+"\nOTA dizini yazılabilir: "+new File("/data/ota_package").canWrite(),13);recovery.addView(diagnostic);
+              remoteProbe=button(recovery,"İnternet OTA testi (ROM yazmaz)");remoteProbe.setOnClickListener(v->confirmRemoteProbe());
+              orsTest=button(recovery,"Android → TWRP otomatik test (ROM yazmaz)");orsTest.setOnClickListener(v->confirmOrsTest());
+              Button info=button(recovery,"ORS erişim bilgisi (salt okunur)");info.setOnClickListener(v->job("Erişim kontrol ediliyor…",()->say(orsInfo())));
+              Button wallpaper=button(recovery,"Duvar kağıdı seç (alternatif)");wallpaper.setOnClickListener(v->{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("image/*");i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,92);});
+              SharedPreferences ip=getSharedPreferences(INSTALL_PREF,MODE_PRIVATE);String last=ip.getString("message","");
+              try{if(ip.getLong("target",Long.MAX_VALUE)<=getPackageManager().getPackageInfo(getPackageName(),0).getLongVersionCode())last="Uygulama güncellemesi başarılı · "+APP_VERSION;}catch(Exception ignored){}
+              if(!last.isEmpty())status.setText(last);refresh();
+            }
+            private void line(LinearLayout p){View v=new View(this);v.setBackgroundColor(night?0xff2a374a:0xffdfe6f0);LinearLayout.LayoutParams l=new LinearLayout.LayoutParams(-1,dp(1));l.leftMargin=dp(48);p.addView(v,l);}
+            private void infoRow(LinearLayout p,String glyph,String name,String desc,Runnable action){
+              LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(0,dp(6),0,dp(6));row.setMinimumHeight(dp(desc==null?48:55));p.addView(row,new LinearLayout.LayoutParams(-1,-2));
+              TextView icon=label(glyph,22);icon.setTextColor(accent);icon.setPadding(0,0,0,0);icon.setGravity(Gravity.CENTER);icon.setBackground(shape(secondary,12));row.addView(icon,new LinearLayout.LayoutParams(dp(37),dp(37)));
+              LinearLayout text=new LinearLayout(this);text.setOrientation(1);text.setPadding(dp(11),0,dp(6),0);row.addView(text,new LinearLayout.LayoutParams(0,-2,1));
+              TextView nameView=label(name,15);nameView.setTextColor(ink);nameView.setPadding(0,0,0,0);nameView.setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);text.addView(nameView);
+              if(desc!=null){TextView detail=label(desc,12);detail.setPadding(0,dp(2),0,0);text.addView(detail);}
+              if(action!=null){TextView arrow=label("›",24);arrow.setTextColor(muted);arrow.setPadding(0,0,0,0);row.addView(arrow);row.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x334c84d5),null,shape(0xffffffff,10)));row.setFocusable(true);row.setOnClickListener(v->action.run());}
+            }
+            private void panel(LinearLayout root,LinearLayout p,String title){p.setPadding(dp(14),dp(12),dp(14),dp(12));p.setBackground(shape(surface,24));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=dp(12);root.addView(p,lp);heading(p,title);}
+            private void togglePanel(LinearLayout p,ScrollView scroll){boolean open=p.getVisibility()!=View.VISIBLE;p.setVisibility(open?View.VISIBLE:View.GONE);if(open)p.post(()->scroll.smoothScrollTo(0,p.getTop()));}
+            private void showUiSettings(){if(busy)return;SharedPreferences pref=getSharedPreferences("luna_ui",MODE_PRIVATE);String[] values={"system","light","dark"};String current=pref.getString("theme","system");int chosen="light".equals(current)?1:"dark".equals(current)?2:0;new AlertDialog.Builder(this).setTitle("Görünüm").setSingleChoiceItems(new String[]{"Sistem teması","Açık tema","Koyu tema"},chosen,(d,i)->{pref.edit().putString("theme",values[i]).apply();d.dismiss();recreate();}).setNegativeButton("Kapat",null).show();}
+            private android.graphics.drawable.GradientDrawable primaryShape(){android.graphics.drawable.GradientDrawable d=new android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,new int[]{0xff2659ba,0xff387ce2});d.setCornerRadius(dp(28));return d;}
+            private final class MoonBanner extends android.graphics.drawable.Drawable {
+              private final android.graphics.Paint paint=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+              @Override public void draw(android.graphics.Canvas c){android.graphics.Rect b=getBounds();float w=b.width(),h=b.height();if(w<=0||h<=0)return;int save=c.save();c.translate(b.left,b.top);android.graphics.Path clip=new android.graphics.Path();clip.addRoundRect(new android.graphics.RectF(0,0,w,h),dp(24),dp(24),android.graphics.Path.Direction.CW);c.clipPath(clip);
+                paint.setShader(new android.graphics.LinearGradient(0,0,w,h,new int[]{0xff0b152c,0xff183768,0xff24477c},null,android.graphics.Shader.TileMode.CLAMP));c.drawRect(0,0,w,h,paint);
+                float r=h*1.05f,x=w+h*.35f,y=h*.93f;paint.setShader(new android.graphics.RadialGradient(x-r*.4f,y-r*.45f,r*1.5f,new int[]{0xff547bb0,0xff294c81,0xff10274b},null,android.graphics.Shader.TileMode.CLAMP));c.drawCircle(x,y,r,paint);paint.setShader(null);paint.setColor(0x608bb8ff);paint.setStyle(android.graphics.Paint.Style.STROKE);paint.setStrokeWidth(dp(1));c.drawCircle(x,y,r,paint);paint.setStyle(android.graphics.Paint.Style.FILL);paint.setColor(0x88c7e0ff);for(int i=0;i<9;i++){float sx=w*(.34f+(i*17%61)/100f),sy=h*(.08f+(i*13%57)/100f);c.drawCircle(sx,sy,dp(1),paint);}c.restoreToCount(save);}
+              @Override public void setAlpha(int a){} @Override public void setColorFilter(android.graphics.ColorFilter f){} @Override public int getOpacity(){return android.graphics.PixelFormat.TRANSLUCENT;}
+            }
+            private android.graphics.drawable.GradientDrawable shape(int color,int radius){android.graphics.drawable.GradientDrawable d=new android.graphics.drawable.GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
+            private LinearLayout section(LinearLayout root){LinearLayout c=new LinearLayout(this);c.setOrientation(1);c.setPadding(dp(16),dp(14),dp(16),dp(14));c.setBackground(shape(surface,24));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,dp(12),0,dp(4));root.addView(c,lp);return c;}
+            private void heading(LinearLayout root,String title){TextView t=label(title,19);t.setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);root.addView(t);}
+            private void chooseAppUpdate(){if(busy)return;Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("*/*");startActivityForResult(i,93);}
+            private static String hex(byte[] bytes){StringBuilder b=new StringBuilder();for(byte a:bytes)b.append(String.format(java.util.Locale.ROOT,"%02x",a&255));return b.toString();}
+            private static void checkSigner(android.content.pm.PackageInfo p)throws Exception{
+              need(p!=null&&p.signingInfo!=null,"APK imzası okunamadı");android.content.pm.Signature[] a=p.signingInfo.getApkContentsSigners();
+              need(a!=null&&a.length==1&&SIGNER.equals(hex(MessageDigest.getInstance("SHA-256").digest(a[0].toByteArray()))),"LUNA imzası eşleşmiyor");
+            }
+            private android.content.pm.PackageInfo verifyAppApk(File f)throws Exception{
+              android.content.pm.PackageManager pm=getPackageManager();android.content.pm.PackageInfo current=pm.getPackageInfo(getPackageName(),android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES);
+              android.content.pm.PackageInfo next=pm.getPackageArchiveInfo(f.getAbsolutePath(),android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES);
+              need(next!=null&&getPackageName().equals(next.packageName),"Yalnız LUNA Update Center APK kabul edilir");checkSigner(current);checkSigner(next);
+              need(next.getLongVersionCode()>current.getLongVersionCode(),"Yeni uygulama sürümü yok veya eski sürüm");return next;
+            }
+            private void prepareAppUpdate(android.net.Uri selected)throws Exception{
+              need(systemReady(),"Sistem uygulaması yetkileri eksik");
+              File dir=new File(getFilesDir(),"app-updates");need(dir.isDirectory()||dir.mkdir(),"Güncelleme dizini oluşturulamadı");
+              File f=new File(dir,java.util.UUID.randomUUID().toString()+".apk");need(f.createNewFile(),"Geçici dosya oluşturulamadı");
+              HttpURLConnection c=null;boolean ok=false;
+              try{
+                if(selected==null)c=connection(APP_FEED);
+                long started=SystemClock.elapsedRealtime();
+                try(InputStream in=selected==null?c.getInputStream():getContentResolver().openInputStream(selected);FileOutputStream out=new FileOutputStream(f)){
+                  need(in!=null,"APK açılamadı");byte[] b=new byte[32768];long count=0;int n;while((n=in.read(b))!=-1){count+=n;need(count<=APP_LIMIT,"APK boyut sınırı aşıldı");out.write(b,0,n);if(selected==null)reportProgress(count,c.getContentLengthLong(),started);}out.getFD().sync();need(count>0,"Boş APK");}
+                android.content.pm.PackageInfo next=verifyAppApk(f);ok=true;
+                runOnUiThread(()->{status.setText("Uygulama imzası doğrulandı · "+next.versionName);new AlertDialog.Builder(this).setTitle("LUNA güncellemesi hazır").setMessage("Yeni sürüm: "+next.versionName+"\nYalnızca Update Center güncellenir; kişisel veriler ve ROM korunur. Android kurulum onayı gerekir.").setNegativeButton("Vazgeç",(d,x)->f.delete()).setPositiveButton("Kur",(d,x)->launchAppInstaller(f)).show();});
+              }finally{if(c!=null)c.disconnect();if(!ok)f.delete();}
+            }
+            private static java.lang.ref.WeakReference<MainActivity> activeUi=new java.lang.ref.WeakReference<>(null);
+            private static final String INSTALL_ACTION="org.lunaos.m14.updater.INSTALL_RESULT";
+            private static final String INSTALL_PREF="luna-install-status";
+            private void launchAppInstaller(File f){
+              try{
+                verifyAppApk(f);
+                if(!getPackageManager().canRequestPackageInstalls()){
+                  status.setText("Android, LUNA için uygulama kurma izni istiyor. İzin verdikten sonra güncellemeyi tekrar seç.");f.delete();
+                  startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,android.net.Uri.parse("package:"+getPackageName())));return;
+                }
+                job("APK Android kurulum oturumuna aktarılıyor…",()->submitAppSession(f));
+              }catch(Exception e){f.delete();status.setText("Uygulama kurulumu başlatılamadı: "+e.getMessage());}
+            }
+            private void submitAppSession(File f)throws Exception{
+              android.content.pm.PackageInfo next=verifyAppApk(f);
+              android.content.pm.PackageInstaller pi=getPackageManager().getPackageInstaller();
+              android.content.pm.PackageInstaller.SessionParams p=new android.content.pm.PackageInstaller.SessionParams(android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+              p.setAppPackageName(getPackageName());p.setSize(f.length());
+              p.setRequireUserAction(android.content.pm.PackageInstaller.SessionParams.USER_ACTION_REQUIRED);
+              for(android.content.pm.PackageInstaller.SessionInfo info:pi.getMySessions()){
+                if(getPackageName().equals(info.getAppPackageName()))throw new IOException("Önceki LUNA kurulum oturumu hâlâ açık ("+info.getSessionId()+"). Android kurulum onayını tamamla veya iptal et.");
+              }
+              int id=-1;boolean committed=false;
+              try{
+                id=pi.createSession(p);
+                try(android.content.pm.PackageInstaller.Session session=pi.openSession(id)){
+                  try(InputStream in=new FileInputStream(f);OutputStream out=session.openWrite("base.apk",0,f.length())){
+                    byte[] b=new byte[32768];int n;long total=0;while((n=in.read(b))!=-1){out.write(b,0,n);total+=n;}need(total==f.length(),"APK aktarım boyutu uyuşmuyor");session.fsync(out);
+                  }
+                  getSharedPreferences(INSTALL_PREF,MODE_PRIVATE).edit().putInt("session",id).putLong("target",next.getLongVersionCode()).putString("message","Android kurulum onayı bekleniyor").commit();
+                  Intent callback=new Intent(this,InstallStatusReceiver.class).setAction(INSTALL_ACTION);
+                  PendingIntent pending=PendingIntent.getBroadcast(this,id,callback,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_MUTABLE);
+                  say("Android kurulum onayı bekleniyor · "+next.versionName);
+                  session.commit(pending.getIntentSender());committed=true;
+                }
+              }finally{if(!committed&&id>=0){try{pi.abandonSession(id);}catch(Exception ignored){}getSharedPreferences(INSTALL_PREF,MODE_PRIVATE).edit().remove("session").apply();}f.delete();}
+            }
+            public static final class InstallStatusReceiver extends BroadcastReceiver{
+              @Override public void onReceive(Context c,Intent i){
+                if(!INSTALL_ACTION.equals(i.getAction()))return;
+                SharedPreferences prefs=c.getSharedPreferences(INSTALL_PREF,Context.MODE_PRIVATE);
+                int id=i.getIntExtra(android.content.pm.PackageInstaller.EXTRA_SESSION_ID,-1);
+                if(id<0||id!=prefs.getInt("session",-2))return;
+                int result=i.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS,android.content.pm.PackageInstaller.STATUS_FAILURE);
+                String msg=i.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);
+                MainActivity a=activeUi.get();
+                if(result==android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION){
+                  Intent confirm=i.getParcelableExtra(Intent.EXTRA_INTENT,Intent.class);
+                  String m="Android kurulum onayı gerekiyor";
+                  if(confirm!=null&&a!=null&&!a.isFinishing()&&!a.isDestroyed()){
+                    try{a.startActivity(confirm);}catch(Exception e){m="Kurulum onayı açılamadı: "+e.getMessage();try{c.getPackageManager().getPackageInstaller().abandonSession(id);}catch(Exception ignored){}}
+                  }else{m="Kurulum onayı açılamadı; LUNA açıkken yeniden dene.";try{c.getPackageManager().getPackageInstaller().abandonSession(id);}catch(Exception ignored){}}
+                  prefs.edit().putString("message",m).apply();if(a!=null)a.status.setText(m);return;
+                }
+                String m=result==android.content.pm.PackageInstaller.STATUS_SUCCESS?"Uygulama güncellemesi başarılı":"Kurulum sonucu: "+result+" — "+(msg==null?"Android ayrıntı vermedi":msg);
+                prefs.edit().remove("session").putString("message",m).apply();if(a!=null&&!a.isDestroyed())a.status.setText(m);
+              }
+            }
+          
+            private String orsInfo(){
+              File c=new File("/cache"),r=new File("/cache/recovery");
+              return "Sistem yetkileri: "+systemReady()+"\nCACHE izni: "+(checkSelfPermission("android.permission.ACCESS_CACHE_FILESYSTEM")==0)+"\n/cache yazılabilir: "+c.canWrite()+"\n/cache/recovery yazılabilir: "+r.canWrite()+"\nUID: "+android.os.Process.myUid()+"\nBu ekran yeniden başlatmaz.";
+            }
+            private void confirmOrsTest(){
+              if(busy||!systemReady())return;
+              new AlertDialog.Builder(this).setTitle("Android → TWRP ORS testi")
+                .setMessage("Yalnız doğrulanmış 2 KB test ZIP’i çalıştırılır. ROM bölümlerine yazılmaz. Telefon yeniden başlayacak; önce işlerini kaydet. Pil en az %50 olmalı. Bu test sistem bölümlerine yazmaz.")
+                .setNegativeButton("Vazgeç",null).setPositiveButton("Test et",(d,w)->job("ORS testi hazırlanıyor…",()->runOrsTest())).show();
+            }
+            private static StructStat statOrAbsent(File f)throws IOException{
+              try{return Os.lstat(f.getAbsolutePath());}
+              catch(ErrnoException e){if(e.errno==OsConstants.ENOENT)return null;throw new IOException(f+": "+e.getMessage(),e);}
+            }
+            private static void safeDirectory(File f)throws Exception{
+              StructStat st=statOrAbsent(f);
+              need(st!=null&&OsConstants.S_ISDIR(st.st_mode)&&f.getCanonicalPath().equals(f.getAbsolutePath()),"Güvenli dizin bulunamadı: "+f);
+            }
+            private static void stageNew(File target,byte[] bytes)throws Exception{
+              need(statOrAbsent(target)==null,"Mevcut dosya korundu: "+target);
+              boolean created=false;
+              String phase="exclusive-open";
+              try{
+                // Fixed test targets only. O_EXCL refuses existing files, including symlinks.
+                java.io.FileDescriptor fd=Os.open(target.getAbsolutePath(),OsConstants.O_WRONLY|OsConstants.O_CREAT|OsConstants.O_EXCL|OsConstants.O_NOFOLLOW,0600);
+                created=true;
+                try{
+                  phase="write";
+                  int offset=0;
+                  while(offset<bytes.length){int n=Os.write(fd,bytes,offset,bytes.length-offset);need(n>0,"Kısa yazma: "+target);offset+=n;}
+                  phase="fsync";Os.fsync(fd);
+                }finally{Os.close(fd);}
+                phase="readback";
+                need(java.util.Arrays.equals(bytes,readSmallFile(target)),"Dosya doğrulanamadı: "+target);
+              }catch(Exception e){
+                boolean removed=!created||target.delete();
+                throw new IOException(target+" ["+phase+"]: "+e.getMessage()+(removed?"":"; dosya temizlenemedi, yeniden deneme"),e);
+              }
+            }
+            private static byte[] readSmallFile(File f)throws IOException{
+              need(f.length()<=16384,"Test dosyası çok büyük");
+              try(InputStream in=new FileInputStream(f);ByteArrayOutputStream out=new ByteArrayOutputStream()){
+                byte[] b=new byte[1024];int n;while((n=in.read(b))!=-1){out.write(b,0,n);need(out.size()<=16384,"Test dosyası çok büyük");}return out.toByteArray();}
+            }
+            private void confirmRemoteProbe(){
+              if(busy||!systemReady())return;
+              new AlertDialog.Builder(this).setTitle("İnternet üzerinden OTA testi").setMessage("GitHub üzerinden yalnız orijinal imzalı 2179 baytlık test ZIP’i indirilir. Sistem bölümlerine yazılmaz. Telefon recovery üzerinden yeniden başlar. İşlerini kaydet; pil en az %50 olmalı.")
+                .setNegativeButton("Vazgeç",null).setPositiveButton("İndir ve test et",(d,w)->job("İmzalı test indiriliyor…",()->runOrsTest(true))).show();
+            }
+            private void runOrsTest()throws Exception{runOrsTest(false);}
+            private void runOrsTest(boolean remote)throws Exception{
+              need(systemReady(),"Sistem yetkileri eksik: "+orsInfo());
+              need("M146BXXSFDZI1".equals(Build.BOOTLOADER),"Yanlış bootloader");
+              UserManager um=getSystemService(UserManager.class);need(um!=null&&um.isSystemUser(),"Ana kullanıcı gerekli");
+              need(checkSelfPermission("android.permission.ACCESS_CACHE_FILESYSTEM")==0,"CACHE sistem izni eksik");
+              BatteryManager bm=getSystemService(BatteryManager.class);need(bm!=null&&bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)>=50,"Pil en az %50 olmalı");
+              File cache=new File("/cache"),recovery=new File(cache,"recovery");
+              safeDirectory(cache);safeDirectory(recovery);
+              need(cache.canWrite()&&recovery.canWrite(),"ORS dizini yazılamıyor: "+orsInfo());
+              need(cache.getUsableSpace()>1048576,"Cache boş alanı yetersiz");
+              File ors=new File(recovery,"openrecoveryscript"),command=new File(recovery,"command"),probe=new File(cache,remote?"luna-r584r4-feed-probe.zip":"luna-r584-android-probe.zip");
+              need(statOrAbsent(ors)==null,"Mevcut ORS komutu korunuyor. Test durdu.");
+              StructStat cs=statOrAbsent(command);need(cs==null||(OsConstants.S_ISREG(cs.st_mode)&&cs.st_size==0),"Mevcut recovery komutu korunuyor. Test durdu.");
+              need(statOrAbsent(probe)==null,"Önceki Android ORS test ZIP'i mevcut; üzerine yazılmadı.");
+              byte[] original=Base64.decode(PROBE_B64,Base64.DEFAULT);
+              byte[] bytes=remote?small(PROBE_FEED):original;
+              need(java.util.Arrays.equals(bytes,original),"Sunucudaki test paketi orijinal imzalı ZIP ile aynı değil");
+              byte[] script=("install "+probe.getAbsolutePath()+"\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+              boolean madeProbe=false,madeOrs=false,rebootRequested=false;
+              try{
+                stageNew(probe,bytes);madeProbe=true;
+                need(digest(probe).equals(PROBE_SHA),"Test ZIP SHA256 hatası");verifyRecoveryZip(probe);
+                need(bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)>=50,"Pil %50 altına düştü");
+                PowerManager pm=getSystemService(PowerManager.class);need(pm!=null,"PowerManager yok");
+                stageNew(ors,script);madeOrs=true;
+                need(java.util.Arrays.equals(script,readSmallFile(ors)),"ORS içeriği uyuşmuyor");
+                say("ORS hazır; telefon recovery moduna geçiyor…");
+                rebootRequested=true;pm.reboot("recovery");
+                // If reboot returns, preserve the staged command because reboot may already be pending.
+                say("Recovery yeniden başlatma istendi. Sonucu ekrandan kontrol et.");
+              }catch(Exception e){
+                if(!rebootRequested){if(madeOrs)ors.delete();if(madeProbe)probe.delete();}
+                throw new IOException("ORS: "+e.getClass().getSimpleName()+" — "+e.getMessage()+(rebootRequested?" (komut hazırlanmış olabilir; yeniden test etme)":""),e);
+              }
+            }
+          
+            private void confirmProbe(boolean data){
+              if(busy)return;
+              new AlertDialog.Builder(this).setTitle("LUNA recovery testi")
+                .setMessage("Telefon yeniden başlatılacak. Sadece gömülü test ZIP'i çalışır; ROM ve kullanıcı verileri yazılmaz. Önce dosyalarını kaydet. Recovery otomatik dönmezse Reboot > System seç.")
+                .setNegativeButton("Vazgeç",null).setPositiveButton("Test et",(d,w)->job("Recovery testi hazırlanıyor…",()->runProbe(data))).show();
+            }
+            private void runProbe(boolean data)throws Exception{
+              need("M146BXXSFDZI1".equals(Build.BOOTLOADER),"Bu test yalnız SM-M146B M146BXXSFDZI1 içindir");
+              UserManager um=getSystemService(UserManager.class);
+              need(um!=null&&um.isSystemUser(),"Ana kullanıcı gerekli");
+              for(String p:new String[]{"RECOVERY","REBOOT","ACCESS_CACHE_FILESYSTEM"})
+                need(checkSelfPermission("android.permission."+p)==android.content.pm.PackageManager.PERMISSION_GRANTED,"Sistem izni eksik: "+p);
+              BatteryManager bm=getSystemService(BatteryManager.class);
+              need(bm!=null&&bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)>=50,"Pil en az %50 olmalı");
+              File dir=new File(data?"/data/ota_package":"/cache");
+              need(dir.isDirectory()&&dir.canWrite()&&dir.getUsableSpace()>1048576,"OTA dizini yazılamıyor: "+dir);
+              File f=new File(dir,"luna-r56-recovery-probe.zip");
+              need(f.getCanonicalPath().equals(f.getAbsolutePath()),"Beklenmeyen dosya yolu");
+              byte[] bytes=Base64.decode(PROBE_B64,Base64.DEFAULT);
+              if(f.exists())need(f.isFile()&&f.length()==bytes.length&&digest(f).equals(PROBE_SHA),"Önceki test dosyası farklı; durduruldu");
+              else {need(f.createNewFile(),"Test dosyası oluşturulamadı");try(FileOutputStream out=new FileOutputStream(f)){out.write(bytes);out.getFD().sync();}}
+              need(f.length()==bytes.length&&digest(f).equals(PROBE_SHA),"Gömülü test ZIP doğrulanamadı");
+              verifyRecoveryZip(f);
+              if(data){
+                int count=bootCount();need(count>=0,"Boot sayacı okunamadı");
+                need(getPreferences(MODE_PRIVATE).edit().remove("approved_build").putString("pending_build",BUILD).putInt("pending_boot",count).commit(),"Test kaydı yazılamadı");
+              }
+              try{android.os.RecoverySystem.installPackage(this,f);}
+              catch(Exception e){if(data)getPreferences(MODE_PRIVATE).edit().remove("pending_build").remove("pending_boot").apply();throw e;}
+            }
+            private int bootCount(){return android.provider.Settings.Global.getInt(getContentResolver(),"boot_count",-1);}
+            private boolean recoveryApproved(){return BUILD.equals(getPreferences(MODE_PRIVATE).getString("approved_build",""));}
+            private boolean probePending(){android.content.SharedPreferences p=getPreferences(MODE_PRIVATE);int before=p.getInt("pending_boot",-1);return BUILD.equals(p.getString("pending_build",""))&&before>=0&&bootCount()>before;}
+            private boolean systemReady(){int flags=getApplicationInfo().flags;return (flags&(android.content.pm.ApplicationInfo.FLAG_SYSTEM|android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0 && checkSelfPermission("android.permission.RECOVERY")==android.content.pm.PackageManager.PERMISSION_GRANTED && checkSelfPermission("android.permission.REBOOT")==android.content.pm.PackageManager.PERMISSION_GRANTED;}
+            private void approveRecovery(){
+              if(!probePending()||!systemReady())return;
+              new AlertDialog.Builder(this).setTitle("Recovery testi sonucu").setMessage("Yalnız recovery ekranında LUNA_R56_RECOVERY_PROBE_OK yazısını gördüysen ve ROM normal açıldıysa onayla. Görmediysen onaylama. Bu onay yalnız bu derleme içindir.")
+                .setNegativeButton("Başarısız / iptal",(d,w)->{getPreferences(MODE_PRIVATE).edit().remove("pending_build").remove("approved_build").apply();refresh();})
+                .setPositiveButton("Başarı yazısını gördüm",(d,w)->{getPreferences(MODE_PRIVATE).edit().putString("approved_build",BUILD).remove("pending_build").commit();refresh();say("Recovery test sonucu onaylandı; imzalı yayın gerekir.");}).show();
+            }
+            private void verifyRecoveryZip(File f)throws Exception{
+              File cert=File.createTempFile("luna-ota-cert-",".zip",getCacheDir());
+              try{try(java.util.zip.ZipOutputStream out=new java.util.zip.ZipOutputStream(new FileOutputStream(cert))){out.putNextEntry(new java.util.zip.ZipEntry("luna-ota.x509.der"));out.write(Base64.decode(OTA_CERT,Base64.DEFAULT));out.closeEntry();}
+                android.os.RecoverySystem.verifyPackage(f,null,cert);
+              }finally{cert.delete();}
+            }
+            private void identifySystemBuild(){
+              BUILD="UNKNOWN"; SEQUENCE=-1;
+              try{String h=digest(new File("/system/priv-app/LunaUpdater/LunaUpdater.apk"));
+                if(h.equals("2cfe7e3c89ef0a6c618ca7f080d442a6389bfa861a3b00cc8fd0f3870eac7858")){BUILD="A17-R590";SEQUENCE=590;}
+                else if(h.equals("278841030dcf0c964201d2388ee3af96ea6caa1f3695951f1d0c458df79757b5")){BUILD="A17-R591";SEQUENCE=591;}
+                else if(h.equals("@@R8_SYSTEM_APK@@")){BUILD="A17-R592";SEQUENCE=592;}
+              }catch(Exception ignored){}
+            }
+            private Button localR7;
+            private static final long R7_BYTES=@@DELTA_BYTES@@L;
+            private static final String R7_SHA="@@DELTA_SHA@@";
+            private void selectR7(){
+              if(busy||!systemReady()||SEQUENCE!=590)return;
+              Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("*/*");i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,94);
+            }
+            private void confirmLocalR7(android.net.Uri u){
+              if(busy)return;
+              new AlertDialog.Builder(this).setTitle("R6 → R8 Delta OTA").setMessage("Yalnızca bilinen imzalı R8 Delta ZIP kabul edilir. En az 9 GB ek geçici alan, %60 pil ve yedek gerekir. TWRP kaynak super hash kontrolü yapar. Seyahat öncesinde kurma.").setNegativeButton("Vazgeç",null).setPositiveButton("Doğrula ve kur",(d,w)->job("Yerel OTA hazırlanıyor…",()->installLocalR7(u))).show();
+            }
+            private void installLocalR7(android.net.Uri uri)throws Exception{
+              identifySystemBuild();need(SEQUENCE==590&&systemReady(),"Yalnız doğrulanmış R6 sisteminde kullanılabilir");
+              need(new File("/data").getUsableSpace()>9300000000L+R7_BYTES,"Delta için 9 GB geçici alan gerekli");
+              need("M146BXXSFDZI1".equals(Build.BOOTLOADER),"Yanlış bootloader");
+              UserManager um=getSystemService(UserManager.class);need(um!=null&&um.isSystemUser(),"Ana kullanıcı gerekli");
+              need(checkSelfPermission("android.permission.ACCESS_CACHE_FILESYSTEM")==0,"CACHE izni eksik");
+              BatteryManager bm=getSystemService(BatteryManager.class);need(bm!=null&&bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)>=60,"Pil en az %60 olmalı");
+              File cache=new File("/cache"),recovery=new File(cache,"recovery");safeDirectory(cache);safeDirectory(recovery);
+              need(cache.canWrite()&&recovery.canWrite(),"ORS dizini yazılamıyor");
+              File ors=new File(recovery,"openrecoveryscript"),command=new File(recovery,"command");
+              need(statOrAbsent(ors)==null,"Mevcut ORS komutu korundu");
+              StructStat cs=statOrAbsent(command);need(cs==null||(OsConstants.S_ISREG(cs.st_mode)&&cs.st_size==0),"Mevcut recovery komutu korundu");
+              File dir=cache;if(cache.getUsableSpace()<=R7_BYTES+268435456L){dir=new File("/data/ota_package");safeDirectory(dir);}
+              need(dir.canWrite()&&dir.getUsableSpace()>R7_BYTES+268435456L,"OTA dizini yazılamıyor veya alan yetersiz");
+              File dst=new File(dir,"luna-local-r592-delta.zip");need(dst.getCanonicalPath().equals(dst.getAbsolutePath())&&statOrAbsent(dst)==null,"Önceki paket mevcut");
+              boolean made=false,madeOrs=false,rebootRequested=false;
+              try{long n=0,started=SystemClock.elapsedRealtime();
+                try(InputStream in=getContentResolver().openInputStream(uri)){need(in!=null,"ZIP açılamadı");
+                  java.io.FileDescriptor fd=Os.open(dst.getAbsolutePath(),OsConstants.O_WRONLY|OsConstants.O_CREAT|OsConstants.O_EXCL|OsConstants.O_NOFOLLOW,0600);made=true;
+                  try(FileOutputStream out=new FileOutputStream(fd)){byte[] buf=new byte[262144];int k;while((k=in.read(buf))!=-1){n+=k;need(n<=R7_BYTES,"Yanlış paket boyutu");out.write(buf,0,k);reportProgress(n,R7_BYTES,started);}out.getFD().sync();}
+                }
+                need(n==R7_BYTES&&dst.length()==R7_BYTES&&digest(dst).equals(R7_SHA),"R8 Delta boyut/SHA256 uyuşmuyor");
+                say("Recovery imzası doğrulanıyor…");verifyRecoveryZip(dst);
+                need(bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)>=60&&systemReady(),"Pil veya izin geçersiz");
+                identifySystemBuild();need(SEQUENCE==590,"Kaynak sürüm değişti");
+                need(statOrAbsent(ors)==null,"Mevcut ORS komutu korundu");cs=statOrAbsent(command);need(cs==null||(OsConstants.S_ISREG(cs.st_mode)&&cs.st_size==0),"Mevcut recovery komutu korundu");
+                byte[] script=("install "+dst.getAbsolutePath()+"\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                PowerManager pm=getSystemService(PowerManager.class);need(pm!=null,"PowerManager yok");
+                stageNew(ors,script);madeOrs=true;need(java.util.Arrays.equals(script,readSmallFile(ors)),"ORS doğrulaması başarısız");
+                say("R8 Delta doğrulandı; TWRP başlatılıyor…");rebootRequested=true;pm.reboot("recovery");
+              }catch(Exception e){if(!rebootRequested){if(madeOrs)ors.delete();if(made)dst.delete();}throw new IOException("Yerel OTA: "+e.getMessage()+(rebootRequested?"; ORS hazırlanmış olabilir, tekrar deneme":""),e);}
+            }
+            private void confirmInstall(){
+              if(ORS_TEST_ONLY||busy||release==null||!systemReady()||!release.optBoolean("auto_install",false))return;
+              new AlertDialog.Builder(this).setTitle("LUNA OTA kurulumu").setMessage("İmzalı güncelleme indirilecek ve doğrulanacak; telefon recovery üzerinden yeniden başlayacak. Yedek al, pili en az %60 yap. Başarısız olursa kurulumu tekrarlama.").setNegativeButton("Vazgeç",null).setPositiveButton("İndir ve kur",(d,w)->job("OTA hazırlanıyor…",()->installRelease())).show();
+            }
+            private void installRelease()throws Exception{
+              need(!ORS_TEST_ONLY&&systemReady(),"Sistem yetkisi eksik");
+              need("M146BXXSFDZI1".equals(Build.BOOTLOADER),"Yanlış bootloader");
+              UserManager um=getSystemService(UserManager.class);need(um!=null&&um.isSystemUser(),"Ana kullanıcı gerekli");
+              need(checkSelfPermission("android.permission.ACCESS_CACHE_FILESYSTEM")==0,"CACHE izni eksik");
+              BatteryManager bm=getSystemService(BatteryManager.class);need(bm!=null&&bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)>=60,"Pil en az %60 olmalı");
+              JSONObject r=verify(signedPayload,signedSignature);
+              need(r.getBoolean("auto_install")&&r.optBoolean("recovery_compatible",false)&&r.optBoolean("super_only",false)&&r.optBoolean("no_format_data",false)&&"twrp-ors-v1".equals(r.optString("install_method")),"Yayın ORS kurulumuna uygun değil");
+              File cache=new File("/cache"),recovery=new File(cache,"recovery");safeDirectory(cache);safeDirectory(recovery);
+              need(cache.canWrite()&&recovery.canWrite(),"ORS dizini yazılamıyor");
+              File ors=new File(recovery,"openrecoveryscript"),command=new File(recovery,"command");
+              need(statOrAbsent(ors)==null,"Mevcut ORS komutu korundu");
+              StructStat cs=statOrAbsent(command);need(cs==null||(OsConstants.S_ISREG(cs.st_mode)&&cs.st_size==0),"Mevcut recovery komutu korundu");
+              long size=r.getLong("bytes");
+              if(r.optBoolean("delta",false))need(new File("/data").getUsableSpace()>9300000000L+size,"Delta için 9 GB geçici alan gerekli");
+              // /cache is the tested route. For larger signed packages, use only a verified writable fixed data path.
+              File dir=cache;
+              if(cache.getUsableSpace()<=size+268435456L){dir=new File("/data/ota_package");safeDirectory(dir);need(dir.canWrite(),"Büyük OTA için /data/ota_package yazılamıyor");}
+              need(dir.getUsableSpace()>size+268435456L,"OTA için boş alan yetersiz");
+              File dst=new File(dir,"luna-ota-"+r.getLong("sequence")+".zip");
+              need(dst.getCanonicalPath().equals(dst.getAbsolutePath())&&statOrAbsent(dst)==null,"Önceki paket mevcut; üzerine yazılmadı: "+dst);
+              boolean made=false,madeOrs=false,rebootRequested=false;
+              try{
+                HttpURLConnection c=connection(r.getString("url"));long n=0,started=SystemClock.elapsedRealtime();
+                try{
+                  java.io.FileDescriptor fd=Os.open(dst.getAbsolutePath(),OsConstants.O_WRONLY|OsConstants.O_CREAT|OsConstants.O_EXCL|OsConstants.O_NOFOLLOW,0600);made=true;
+                  try(FileOutputStream out=new FileOutputStream(fd);InputStream in=c.getInputStream()){
+                    byte[] b=new byte[262144];int k;while((k=in.read(b))!=-1){n+=k;need(n<=size,"Paket beklenenden büyük");out.write(b,0,k);reportProgress(n,size,started);}out.getFD().sync();
+                  }
+                }finally{c.disconnect();}
+                need(n==size&&dst.length()==size&&digest(dst).equals(r.getString("sha256")),"OTA boyut/SHA256 hatası");
+                say("Recovery imzası doğrulanıyor…");verifyRecoveryZip(dst);
+                need(bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)>=60&&systemReady(),"Pil veya sistem yetkisi artık geçerli değil");
+                need(statOrAbsent(ors)==null,"Mevcut ORS komutu korundu");cs=statOrAbsent(command);need(cs==null||(OsConstants.S_ISREG(cs.st_mode)&&cs.st_size==0),"Mevcut recovery komutu korundu");
+                byte[] script=("install "+dst.getAbsolutePath()+"\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                PowerManager pm=getSystemService(PowerManager.class);need(pm!=null,"PowerManager yok");
+                stageNew(ors,script);madeOrs=true;
+                need(java.util.Arrays.equals(script,readSmallFile(ors)),"ORS doğrulaması başarısız");
+                say("İmzalı OTA doğrulandı; TWRP başlatılıyor…");rebootRequested=true;pm.reboot("recovery");
+                say("Recovery başlatma istendi. Sonucu kontrol et.");
+              }catch(Exception e){if(!rebootRequested){if(madeOrs)ors.delete();if(made)dst.delete();}throw new IOException("OTA: "+e.getMessage()+(rebootRequested?"; ORS hazırlanmış olabilir, tekrar başlatma":""),e);}
+            }
+            @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==94){if(result==RESULT_OK&&data!=null&&data.getData()!=null)confirmLocalR7(data.getData());return;}if(request==93){if(result==RESULT_OK&&data!=null&&data.getData()!=null){final android.net.Uri selected=data.getData();job("APK imzası doğrulanıyor…",()->prepareAppUpdate(selected));}return;}if(request==92){if(result!=RESULT_OK||data==null||data.getData()==null)return;final android.net.Uri photo=data.getData();new AlertDialog.Builder(this).setTitle("Duvar kağıdını uygula").setItems(new String[]{"Ana ekran","Kilit ekranı","Her ikisi"},(d,which)->job("Duvar kağıdı uygulanıyor…",()->{android.app.WallpaperManager wm=android.app.WallpaperManager.getInstance(this);need(wm.isWallpaperSupported()&&wm.isSetWallpaperAllowed(),"Duvar kağıdı izinli değil");int flags=which==0?android.app.WallpaperManager.FLAG_SYSTEM:which==1?android.app.WallpaperManager.FLAG_LOCK:android.app.WallpaperManager.FLAG_SYSTEM|android.app.WallpaperManager.FLAG_LOCK;try(InputStream stream=getContentResolver().openInputStream(photo)){need(stream!=null,"Görsel açılamadı");wm.setStream(stream,null,true,flags);}say("Duvar kağıdı uygulandı.");})).show();return;}if(request!=91||result!=RESULT_OK||data==null||data.getData()==null)return;final android.net.Uri u=data.getData();job("ZIP dışa aktarılıyor…",()->{JSONObject r=verify(signedPayload,signedSignature);File f=new File(getFilesDir(),"luna-update.zip");need(f.length()==r.getLong("bytes")&&digest(f).equals(r.getString("sha256")),"Paket doğrulaması başarısız");try(InputStream in=new FileInputStream(f);OutputStream out=getContentResolver().openOutputStream(u,"w")){need(out!=null,"Hedef açılamadı");byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)out.write(b,0,n);}say("ZIP dışa aktarıldı. Recovery üzerinden manuel kurulum gerekir.");});}
+          
+            private int dp(int n){return (int)(n*getResources().getDisplayMetrics().density+0.5f);}
+            private TextView label(String t,int s){TextView v=new TextView(this);v.setText(t);v.setTextSize(s);if(NEW_DESIGN){v.setTextColor(s<=14?muted:ink);v.setLineSpacing(dp(2),1.05f);}v.setPadding(0,dp(8),0,dp(8));return v;}
+            private Button button(LinearLayout r,String t){Button b=new Button(this);b.setText(t);b.setAllCaps(false);if(NEW_DESIGN){b.setTextSize(15);b.setTextColor(ink);b.setMinHeight(dp(52));b.setMinimumHeight(dp(52));b.setPadding(dp(12),dp(8),dp(12),dp(8));b.setGravity(Gravity.CENTER);android.content.res.ColorStateList colors=new android.content.res.ColorStateList(new int[][]{new int[]{-android.R.attr.state_enabled},new int[]{}},new int[]{muted,accent});b.setTextColor(colors);b.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x332857b5),shape(secondary,24),null));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,dp(5),0,dp(5));r.addView(b,lp);}else r.addView(b);return b;}
+            private void refresh(){if(localR7!=null)localR7.setEnabled(!busy&&systemReady()&&SEQUENCE==590);if(appUpdate!=null)appUpdate.setEnabled(!busy);if(onlineUpdate!=null)onlineUpdate.setEnabled(!busy);check.setEnabled(!busy);download.setEnabled(!busy&&release!=null);remove.setEnabled(!busy);if(export!=null)export.setEnabled(!busy&&downloaded!=null&&signedPayload!=null);if(probeCache!=null)probeCache.setEnabled(!busy);if(probeData!=null)probeData.setEnabled(!busy&&systemReady());if(approveProbe!=null)approveProbe.setEnabled(!busy&&systemReady()&&probePending());if(orsTest!=null)orsTest.setEnabled(!busy&&systemReady());if(remoteProbe!=null)remoteProbe.setEnabled(!busy&&systemReady());if(install!=null)install.setEnabled(!ORS_TEST_ONLY&&!busy&&systemReady()&&checkSelfPermission("android.permission.ACCESS_CACHE_FILESYSTEM")==0&&release!=null&&release.optBoolean("auto_install",false));}
+            private void reportProgress(long bytes,long total,long started){long now=SystemClock.elapsedRealtime();if(now-progressAt<400&&bytes!=total)return;progressAt=now;double speed=bytes/Math.max(0.001,(now-started)/1000.0);String amount=String.format(java.util.Locale.getDefault(),"%.2f MB · %.2f MB/sn",bytes/1000000.0,speed/1000000.0);final int percent=total>0?(int)Math.min(100,bytes*100.0/total):0;final String text=total>0?amount+" · %"+percent+" · ~"+(long)Math.max(0,(total-bytes)/Math.max(1,speed))+" sn":amount;runOnUiThread(()->{if(!busy)return;progress.setVisibility(View.VISIBLE);progress.setIndeterminate(total<=0);if(total>0)progress.setProgress(percent);status.setText(text);});}
+            private void job(String msg,Job j){if(busy)return;busy=true;progressAt=0;status.setText(msg);refresh();new Thread(()->{try{j.run();}catch(Exception e){runOnUiThread(()->status.setText("DURDURULDU: "+e.getClass().getSimpleName()+" — "+e.getMessage()));}finally{runOnUiThread(()->{busy=false;if(progress!=null)progress.setVisibility(View.GONE);refresh();});}}).start();}
+            private static void need(boolean b,String m)throws IOException{if(!b)throw new IOException(m);}
+            private void say(String s){runOnUiThread(()->status.setText(s));}
+            private static HttpURLConnection connection(String address)throws Exception{URL u=new URL(address);for(int i=0;i<6;i++){need("https".equals(u.getProtocol())&&u.getUserInfo()==null,"Yalnız HTTPS adresi");HttpURLConnection c=(HttpURLConnection)u.openConnection();c.setInstanceFollowRedirects(false);c.setConnectTimeout(20000);c.setReadTimeout(40000);int n=c.getResponseCode();if(n>=300&&n<400){String dest=c.getHeaderField("Location");c.disconnect();need(dest!=null,"Yönlendirme yok");u=new URL(u,dest);continue;}if(n!=200){c.disconnect();throw new IOException("HTTP "+n);}return c;}throw new IOException("Çok fazla yönlendirme");}
+            private static byte[] small(String address)throws Exception{HttpURLConnection c=connection(address);try(InputStream in=c.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1){need(out.size()+n<=262144,"Manifest çok büyük");out.write(b,0,n);}return out.toByteArray();}finally{c.disconnect();}}
+            private static JSONObject verify(byte[] data,byte[] sig)throws Exception{need(SEQUENCE>=590,"Sistem derlemesi doğrulanamadı");PublicKey key=KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(Base64.decode(PUB,Base64.DEFAULT)));Signature v=Signature.getInstance("SHA256withRSA");v.initVerify(key);v.update(data);need(v.verify(sig),"Yayın imzası geçersiz");JSONObject r=new JSONObject(new String(data,"UTF-8"));need("m14x".equals(r.getString("device")),"Yanlış cihaz");need(VERSION.equals(r.getString("from"))&&BUILD.equals(r.getString("from_build")),"Yanlış kaynak sürüm / derleme");need(r.getLong("sequence")>SEQUENCE,"Yeni sürüm yok / eski yayın");need(r.optString("to_build","").matches("A17-R[0-9]{2,5}")&&!BUILD.equals(r.optString("to_build")),"Hedef derleme geçersiz");if(r.optBoolean("auto_install",false))need(r.optBoolean("recovery_compatible",false)&&r.optBoolean("super_only",false)&&r.optBoolean("no_format_data",false)&&"twrp-ors-v1".equals(r.optString("install_method"))&&r.optString("source_super_sha256","").matches("[0-9a-f]{64}"),"Otomatik kurulum yayın politikası eksik");need(r.getString("sha256").matches("[0-9a-f]{64}"),"SHA256 geçersiz");need(r.getLong("bytes")>0&&r.getLong("bytes")<=9000000000L,"Paket boyutu geçersiz");need(r.getString("url").startsWith("https://"),"Paket HTTPS değil");return r;}
+            private void loadRelease(String u)throws Exception{JSONObject outer=new JSONObject(new String(small(u),"UTF-8"));byte[] d=Base64.decode(outer.getString("payload"),Base64.DEFAULT),s=Base64.decode(outer.getString("signature"),Base64.DEFAULT);JSONObject r=verify(d,s);runOnUiThread(()->{release=r;signedPayload=d;signedSignature=s;details.setText("Yeni sürüm: "+r.optString("version")+"\n"+r.optString("notes")+"\n"+r.optLong("bytes")+" bayt\n"+"İmzalı ve uyumlu yayın varsa otomatik ORS kurulumu");status.setText("İmzalı yayın doğrulandı.");refresh();});}
+            private static String digest(File f)throws Exception{MessageDigest d=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(f)){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)d.update(b,0,n);}StringBuilder s=new StringBuilder();for(byte b:d.digest())s.append(String.format(java.util.Locale.ROOT,"%02x",b&255));return s.toString();}
+            private void fetchRelease()throws Exception{JSONObject r=verify(signedPayload,signedSignature);long size=r.getLong("bytes");need(getFilesDir().getUsableSpace()>size+104857600L,"Yetersiz boş alan");File tmp=new File(getFilesDir(),"luna-download.partial"),dst=new File(getFilesDir(),"luna-update.zip");if(tmp.exists())need(tmp.delete(),"Eski geçici dosya silinemedi");HttpURLConnection c=connection(r.getString("url"));long n=0,started=SystemClock.elapsedRealtime();try(InputStream in=c.getInputStream();FileOutputStream out=new FileOutputStream(tmp)){byte[] b=new byte[65536];int k;while((k=in.read(b))!=-1){n+=k;need(n<=size,"Paket beklenenden büyük");out.write(b,0,k);reportProgress(n,size,started);}out.getFD().sync();need(n==size,"Paket boyutu eşleşmedi");need(digest(tmp).equals(r.getString("sha256")),"Paket SHA256 uyuşmuyor");if(dst.exists())need(dst.delete(),"Eski paket silinemedi");need(tmp.renameTo(dst),"Dosya taşıma başarısız");}finally{c.disconnect();tmp.delete();}runOnUiThread(()->{downloaded=dst;status.setText("Paket doğrulandı: "+dst.length()+" bayt. İmzalı yayın uygunsa otomatik kurulum seçilebilir.");refresh();});}
+          }
+          
+          JAVA_R7
+          python3 - <<'PY_PIN_R8'
+          import json,os
+          from pathlib import Path
+          root=Path(os.environ['GITHUB_WORKSPACE'])/'r8-result';d=json.loads((root/'r8-delta-report.json').read_text());u=json.loads((root/'luna9-updater/updater-build.json').read_text());p=Path('MainActivity.java');s=p.read_text()
+          for a,b in {'@@DELTA_BYTES@@':str(d['bytes']),'@@DELTA_SHA@@':d['sha256'],'@@R8_SYSTEM_APK@@':u['apk_sha256']}.items():
+              assert s.count(a)==1,a;s=s.replace(a,b)
+          p.write_text(s)
+          PY_PIN_R8
+          cat > AndroidManifest.xml <<'MANIFEST_R7'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.lunaos.m14.updater" android:versionCode="236" android:versionName="2.2.4">
+           <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="36"/>
+           <uses-permission android:name="android.permission.INTERNET"/>
+           <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+           <uses-permission android:name="android.permission.SET_WALLPAPER"/>
+           <uses-permission android:name="android.permission.RECOVERY"/>
+           <uses-permission android:name="android.permission.REBOOT"/>
+           <uses-permission android:name="android.permission.ACCESS_CACHE_FILESYSTEM"/>
+           <application android:label="LUNA Güncelleme" android:icon="@drawable/luna_icon" android:roundIcon="@drawable/luna_icon" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false" android:enableOnBackInvokedCallback="true" android:usesCleartextTraffic="false">
+            <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:configChanges="orientation|screenSize|keyboardHidden"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+            <receiver android:name=".MainActivity$InstallStatusReceiver" android:exported="false"/>
+           </application>
+          </manifest>
+          
+          MANIFEST_R7
+          cat > res/drawable/luna_icon.xml <<'ICON_R7'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+           <path android:fillColor="#102750" android:pathData="M24,5 L84,5 Q103,5 103,24 L103,84 Q103,103 84,103 L24,103 Q5,103 5,84 L5,24 Q5,5 24,5Z"/>
+           <path android:fillColor="#D9EAFF" android:pathData="M57,23 C32,24 22,43 26,62 C30,82 55,94 75,77 C51,83 36,57 47,38 Q52,29 57,23Z"/>
+           <path android:fillColor="#83C6FF" android:pathData="M76,20 L80,32 L92,36 L80,40 L76,52 L72,40 L60,36 L72,32Z"/>
+          </vector>
+          ICON_R7
+          "$bt/aapt2" compile --dir res -o resources.zip
+          "$bt/aapt2" link -I "$jar" --manifest AndroidManifest.xml --java generated -o unsigned.apk resources.zip
+          javac -encoding UTF-8 -source 8 -target 8 -classpath "$jar" -d classes MainActivity.java generated/org/lunaos/m14/updater/R.java
+          mapfile -d '' classfiles < <(find classes -name '*.class' -print0)
+          "$bt/d8" --min-api 35 --lib "$jar" --output dex "${classfiles[@]}"
+          python3 - <<'DEX'
+          from zipfile import ZipFile, ZIP_DEFLATED
+          from pathlib import Path
+          with ZipFile('unsigned.apk','a',ZIP_DEFLATED) as z:
+              for p in sorted(Path('dex').glob('classes*.dex')): z.write(p,p.name)
+          DEX
+          "$bt/zipalign" -f 4 unsigned.apk aligned.apk
+          out="$GITHUB_WORKSPACE/result"
+          "$bt/apksigner" sign --v2-signing-enabled true --v3-signing-enabled true --ks updater.p12 --ks-key-alias luna-updater --ks-pass env:LUNA_UPDATER_KEY_PASSWORD --key-pass env:LUNA_UPDATER_KEY_PASSWORD --out "$out/LunaUpdater.apk" aligned.apk
+          "$bt/apksigner" verify --verbose --print-certs "$out/LunaUpdater.apk" > "$out/signature.txt"
+          grep -F 'Signer #1 certificate SHA-256 digest: d66b96545a7920daac6b2217c7caef28e8704345841007aff7194abd09f9d6ae' "$out/signature.txt"
+          "$bt/zipalign" -c 4 "$out/LunaUpdater.apk"
+          "$bt/aapt2" dump badging "$out/LunaUpdater.apk" > "$out/badging.txt"
+          grep -F "versionCode='236'" "$out/badging.txt"
+          for perm in RECOVERY REBOOT ACCESS_CACHE_FILESYSTEM; do grep -F "uses-permission: name='android.permission.$perm'" "$out/badging.txt"; done
+          cp feed.der MainActivity.java AndroidManifest.xml "$out/"
+          (cd "$out" && sha256sum LunaUpdater.apk > SHA256SUMS.txt)
+      - name: Upload small APK and public verification files
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUNA-UPDATE-CENTER-2.2.4-R8-DELTA-BRIDGE
+          path: result/
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Publish small signed delta only on explicit request
+        if: ${{ inputs.mode != 'bridge_only' }}
+        env:
+          MODE: ${{ inputs.mode }}
+          DIRECT: ${{ inputs.direct_delta_url }}
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          KEYSTORE: ${{ secrets.LUNA_UPDATER_KEYSTORE_B64 }}
+          LUNA_UPDATER_KEY_PASSWORD: ${{ secrets.LUNA_UPDATER_KEY_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          export WORK="$work"
+          python3 - <<'PY_FETCH_DELTA'
+          import os,json,re,hashlib,urllib.parse,zipfile,struct,subprocess
+          from pathlib import Path
+          import requests
+          root=Path('r8-result');r=json.loads((root/'r8-delta-report.json').read_text()); p=Path(os.environ['WORK']);name=r['file'];size=r['bytes'];sha=r['sha256']
+          assert 0<size<=64*1024*1024,'Delta >64 MiB; no large GitHub upload. Use local signed ZIP or other verified direct host.'
+          u=os.environ['DIRECT'].strip();token=os.environ.get('GOFILE_TOKEN','');owner=not bool(u)
+          def trusted(u):
+           a=urllib.parse.urlsplit(u);return a.scheme=='https' and a.hostname and not a.username and not a.password and (a.hostname=='gofile.io' or a.hostname.endswith('.gofile.io'))
+          if owner:
+           assert token,'GOFILE_TOKEN required';t=(root/'delta-upload-status.txt').read_text();m=re.search(r'^Download: https://gofile\.io/d/([A-Za-z0-9_-]+)/?$',t,re.M);assert m and 'UPLOAD_VERIFIED' in t,'Verified GoFile delta missing'
+           with requests.get('https://api.gofile.io/contents/'+m.group(1),headers={'Authorization':'Bearer '+token},allow_redirects=False,timeout=30) as resp:
+            assert resp.status_code==200,'GoFile API unavailable';data=resp.json();assert data.get('status')=='ok','GoFile rejected request'
+           d=data['data'];c=d.get('children',d.get('childs',{}));c=list(c.values()) if isinstance(c,dict) else c
+           items=[x for x in [d]+c if isinstance(x,dict) and x.get('name')==name and int(x.get('size',0))==size];assert len(items)==1,'Delta missing';u=items[0].get('directLink') or items[0].get('link');assert isinstance(u,str) and trusted(u),'Untrusted storage link'
+          headers={'Accept-Encoding':'identity'}
+          for _ in range(6):
+           a=urllib.parse.urlsplit(u);assert a.scheme=='https' and a.hostname and not a.username and not a.password,'HTTPS only'
+           if owner:assert trusted(u),'GoFile redirect rejected';headers.update({'Authorization':'Bearer '+token,'Cookie':'accountToken='+token})
+           resp=requests.get(u,headers=headers,stream=True,allow_redirects=False,timeout=(30,120))
+           if resp.is_redirect:u=urllib.parse.urljoin(u,resp.headers['Location']);resp.close();continue
+           break
+          else:raise ValueError('Too many redirects')
+          h=hashlib.sha256();n=0;f=p/name
+          with resp,f.open('xb') as out:
+           assert resp.status_code==200,'Delta download rejected'
+           for b in resp.iter_content(1024*1024):n+=len(b);assert n<=size;h.update(b);out.write(b)
+          assert n==size and h.hexdigest()==sha,'Delta download hash mismatch'
+          cert=root/'luna9-updater/luna-ota-cert.pem';der=subprocess.check_output(['openssl','x509','-in',str(cert),'-outform','DER']);assert hashlib.sha256(der).hexdigest()=='d66b96545a7920daac6b2217c7caef28e8704345841007aff7194abd09f9d6ae'
+          with zipfile.ZipFile(f) as z:
+           assert z.testzip() is None and {'luna-delta.gz','luna-reconstruct'}<=set(z.namelist()) and 'super.img' not in z.namelist()
+           c=z.comment;length,marker,cl=struct.unpack('<H2sH',c[-6:]);assert marker==b'\xff\xff' and cl==len(c) and 6<length<=cl
+           (p/'sig.der').write_bytes(c[-length:-6]);signed_len=n-cl-2
+          proc=subprocess.Popen(['openssl','cms','-verify','-binary','-inform','DER','-in',str(p/'sig.der'),'-content','/dev/stdin','-nointern','-certfile',str(cert),'-noverify','-out','/dev/null'],stdin=subprocess.PIPE)
+          try:
+           with f.open('rb') as src:
+            left=signed_len
+            while left:
+             b=src.read(min(left,1024*1024));assert b;proc.stdin.write(b);left-=len(b)
+           proc.stdin.close();assert proc.wait()==0,'Recovery signature mismatch'
+          except BaseException:proc.kill();proc.wait();raise
+          print('Exact signed delta verified. Small upload cap passed.')
+          PY_FETCH_DELTA
+          printf '%s' "$KEYSTORE" | base64 -d > "$work/key.p12"
+          openssl pkcs12 -in "$work/key.p12" -passin env:LUNA_UPDATER_KEY_PASSWORD -nocerts -nodes -out "$work/key.pem"
+          openssl pkey -in "$work/key.pem" -pubout -outform DER > "$work/pub.der"
+          cmp "$work/pub.der" result/feed.der
+          python3 - <<'PY_SIGN_FEED'
+          import os,json,hashlib,base64,subprocess
+          from pathlib import Path
+          p=Path(os.environ['WORK']);r=json.loads(Path('r8-result/r8-delta-report.json').read_text());assert hashlib.sha256((p/'pub.der').read_bytes()).hexdigest()=='46dfddec8b0b968cf19d854718ff6dcc60e3d3dbca8a264a8aab20cbc13cb573'
+          mode=os.environ['MODE'];assert mode in ('download_only','first_ota_test');auto=mode=='first_ota_test'
+          assert os.environ['GITHUB_REPOSITORY']=='bilalsungu-netizen/LUNA-OS-2'
+          u='https://github.com/'+os.environ['GITHUB_REPOSITORY']+'/releases/download/ota-m14x-eclipse/'+r['file']
+          payload={'device':'m14x','from':'2.0.0','from_build':'A17-R590','to_build':'A17-R592','version':'2.0.0','sequence':592,'bytes':r['bytes'],'sha256':r['sha256'],'source_super_sha256':r['source_super_sha256'],'url':u,'auto_install':auto,'recovery_compatible':True,'super_only':True,'no_format_data':True,'install_method':'twrp-ors-v1','delta':True,'device_tested':False,'notes':'R8 sunlight delta candidate. 9 GB temporary space; back up data. Not device validated.'}
+          b=json.dumps(payload,separators=(',',':')).encode();(p/'payload').write_bytes(b);subprocess.run(['openssl','dgst','-sha256','-sign',str(p/'key.pem'),'-out',str(p/'feed.sig'),str(p/'payload')],check=True)
+          subprocess.run(['openssl','pkey','-pubin','-inform','DER','-in',str(p/'pub.der'),'-out',str(p/'pub.pem')],check=True)
+          subprocess.run(['openssl','dgst','-sha256','-verify',str(p/'pub.pem'),'-signature',str(p/'feed.sig'),str(p/'payload')],check=True)
+          (p/'release.json').write_text(json.dumps({'payload':base64.b64encode(b).decode(),'signature':base64.b64encode((p/'feed.sig').read_bytes()).decode()},separators=(',',':')))
+          (p/'key.pem').unlink();(p/'key.p12').unlink()
+          PY_SIGN_FEED
+          # Do not overwrite an existing release or silently replace an active update.
+          if gh release view ota-m14x-eclipse --repo "$GITHUB_REPOSITORY" --json assets,isDraft,isPrerelease > "$work/old.json" 2>/dev/null; then
+            # Only allow promotion of the exact signed download preview; no ZIP replacement.
+            test "$MODE" = first_ota_test || { echo 'Existing OTA release; no overwrite'; exit 1; }
+            mkdir "$work/previous"
+            gh release download ota-m14x-eclipse --repo "$GITHUB_REPOSITORY" --pattern release.json --dir "$work/previous"
+            python3 - <<'PY_PROMOTE'
+          import json,base64,os,subprocess
+          from pathlib import Path
+          p=Path(os.environ['WORK']);old=json.loads((p/'old.json').read_text());assert old['isPrerelease'] and not old['isDraft'];assert {a['name'] for a in old['assets']}=={'release.json','LUNA_ECLIPSE_R6_to_R8_DELTA.zip'}
+          a=json.loads((p/'previous/release.json').read_text());b=base64.b64decode(a['payload'],validate=True);(p/'old.payload').write_bytes(b);(p/'old.sig').write_bytes(base64.b64decode(a['signature'],validate=True));subprocess.run(['openssl','dgst','-sha256','-verify',str(p/'pub.pem'),'-signature',str(p/'old.sig'),str(p/'old.payload')],check=True)
+          old_payload=json.loads(b);new_payload=json.loads((p/'payload').read_text());assert old_payload['auto_install'] is False and new_payload['auto_install'] is True;old_payload['auto_install']=True;assert old_payload==new_payload,'Existing feed differs; no overwrite'
+          PY_PROMOTE
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/ota-m14x-eclipse/LUNA_ECLIPSE_R6_to_R8_DELTA.zip" -o "$work/existing.zip"
+            cmp "$work/LUNA_ECLIPSE_R6_to_R8_DELTA.zip" "$work/existing.zip"
+            gh release upload ota-m14x-eclipse "$work/release.json" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create ota-m14x-eclipse "$work/LUNA_ECLIPSE_R6_to_R8_DELTA.zip" "$work/release.json" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'ECLIPSE R8 sunlight delta candidate' --notes 'Experimental; requires Update Center 2.2.4 bridge. Device test pending. Not stable.' --draft --prerelease
+            gh release edit ota-m14x-eclipse --repo "$GITHUB_REPOSITORY" --draft=false
+          fi
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/ota-m14x-eclipse/release.json" -o "$work/served.json"
+          cmp "$work/release.json" "$work/served.json"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/ota-m14x-eclipse/LUNA_ECLIPSE_R6_to_R8_DELTA.zip" -o "$work/served.zip"
+          cmp "$work/LUNA_ECLIPSE_R6_to_R8_DELTA.zip" "$work/served.zip"
+          echo 'Small signed R8 feed and anonymous direct ZIP verified. Requires installed bridge; runtime unverified.'
