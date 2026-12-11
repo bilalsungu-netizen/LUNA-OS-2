@@ -1,0 +1,157 @@
+name: LUNA ECLIPSE R7 - publish verified OTA feed
+run-name: R7 signed feed / ${{ inputs.mode }}
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'download_only = safe preview; first_ota_test = enable user-confirmed experimental install; verify_only = no publication'
+        type: choice
+        options:
+          - download_only
+          - verify_only
+          - first_ota_test
+        default: download_only
+      direct_zip_url:
+        description: 'Public direct HTTPS ZIP URL; blank = try GoFile Premium API using existing token'
+        required: false
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: luna-eclipse-r7-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Verify exact R7 and sign or publish feed
+        env:
+          MODE: ${{ inputs.mode }}
+          DIRECT_URL: ${{ inputs.direct_zip_url }}
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          FEED_KEY: ${{ secrets.LUNA_OTA_PRIVATE_KEY_B64 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          export WORK="$work"
+          python3 - <<'PY_PUBLISH'
+          import os, pathlib, json, base64, hashlib, subprocess, urllib.request, urllib.parse, re, zipfile, struct
+          p=pathlib.Path(os.environ['WORK']); mode=os.environ['MODE']
+          assert mode in ('verify_only','download_only','first_ota_test')
+          expected={'file': 'LUNA_ECLIPSE_R6_to_R7_OTA.zip', 'sha256': 'd08c5df5197d38ad99106e6800089aad3cea585d3ded91b53d8db9a4c26f901f', 'bytes': 3749173708, 'from_build': 'A17-R590', 'to_build': 'A17-R591', 'sequence': 591, 'source_super_sha256': '86c1e91ae04bd20ff53cc6bf4721922b5123aefe3668dfea364099066a5e32ba', 'target_super_sha256': '711f39d826716777de2bb9c918851900511535ef8abacbfb46fe91b69a676eb2', 'runtime_verified': False, 'publish': False, 'published': False, 'device_tested': False, 'requires_direct_https_url': True, 'requires_original_feed_private_key': True, 'note': 'Signed ROM candidate; do not install before review. No release.json published.'}
+          (p/'pub.der').write_bytes(base64.b64decode('MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA0G/CIDTiTeKTM+2ojVNrcgwwdE4EyRhpEQqb+aAWoebBNdvasYHMEqSb0JL8Oiy3D8pFmygVX2YYvFRZopsor7b+912atnJuQV64Tyo/strM94tBlxACnazXp65TOuD3ca48ss9iSVUJmqAWIcn8iihAQLZ1Rj+RPq3uOIF8g1LUc7VmtLQEOhDeRyn58MgahzN16ul3VghgpKO8BT8aUgcMLXu85XIFnn/wGCB85Yrb2pwmeKQ76FYfMPcuUdwDaQkF80+E1qz0h4XLZ5mUGB4PNMmaYiyJJ+6HFAziz/zmnPrC0IeyNh9hoXewxq44Fd9u8Un/wviEbJid262ihScN4Qy2N6YLfozVfiS+ct5Am8MUs55C7qEjrt/D3eFoG7PBLtIZrHTmh/M/UGeJ824p4p/fJu6CP7Qx00HmiAX2GG+sppMxJZf8SQoOXrjz4JBiKoT4W0p/mHb3zabmSRJ2lk+EkLPrAXMcti5Jv1QflEAsNyYBmP5F8Vw3CZEPAgMBAAE='))
+          (p/'cert.pem').write_bytes(base64.b64decode('LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUQ1VENDQWsyZ0F3SUJBZ0lJQWxLVmZ5Mm13UDR3RFFZSktvWklodmNOQVFFTUJRQXdJREVlTUJ3R0ExVUUNCkF4TVZURlZPUVNCUFV5QlZjR1JoZEdVZ1EyVnVkR1Z5TUNBWERUSTJNVEV5T1RFeE16SXlNVm9ZRHpJd05UUXcNCk5ERTJNVEV6TWpJeFdqQWdNUjR3SEFZRFZRUURFeFZNVlU1QklFOVRJRlZ3WkdGMFpTQkRaVzUwWlhJd2dnR2kNCk1BMEdDU3FHU0liM0RRRUJBUVVBQTRJQmp3QXdnZ0dLQW9JQmdRREVVcFFOd3lyZWdJSDdBUGRrd0VDQVQvbHYNCkpyVjdDbUhXVW9hcEtldnJMR2tMQWpxZGVnR2hzazJId2JKQk02aHpwU2hYQmhpVVQxMTNZbGZlK0tUVU9GSzgNCkM0WERQQXQ2S0xHOTZjY2R4cXk0Vm1FRUx5WG5tU1pzRXMxNEphQmZ1amVqVXpVUzVIYjFTTkRJZmt0RUZmMTYNClFuUDV3cUk5a3BUa3VKS0lST1BrbjZOVWZ0SDh4YzlqTDZDajBTbXVwS2hYNk5iVHhkY1RGM3V4VVBHT3RPeXcNCnExT2ZsOGxGZXZwQkdVa2U1dWxDRUhYMFJaenNEMG5KWWZYUWZFYS9QVUM2djhzNUVzeDZUWm5oVnVmN2dZNEMNCk1YVytkZEpydVAvbjNyTjRVdzAxRVl0d1ZaREhVTVl4YlF2d3hKRUJJS0huTEUydjFhTW5IYm9mVHFxUGt0NGgNClF5NXJZcEdvb3Iyb3pteG5udklYcXlJZ0FsTTNUTVNwUnA3UGlraFdFNFduVXB4dlg3bnNNM2RpNzJkc0QxaUsNClpyWkk4cTEvN1J2YXdnZU9KMDlwZEVpTjZWYTY1bHJRQVpUdjFIdHdFT2NMVE4xV2ZGelNIWWFjZGl0d1pmWUUNCi9XOTRXYXBxZDlPMjNDNFdRVjlPc3JVQ01OdFQ1YXc5ck1ibzlSa0NBd0VBQWFNaE1COHdIUVlEVlIwT0JCWUUNCkZMenZWQXNWUTBMcTNTbjk1VHhSSTc5QkNnODVNQTBHQ1NxR1NJYjNEUUVCREFVQUE0SUJnUUEwaDV0dzZaSlkNCjYwVmtQUjcwVnBsM1BVMUZTemRjcjN4MUVVaWdmb0dZTkZOdXM4SCtFN2RZc0ZEQ3dlTmw3Wk9lZ3Y1V25jcXYNCndQOGYwaHdFZDJHOEpHS052dTdpVytHVkw5WWt4dGdpbDVOUmVYbzBvMVZRSjNBWHJNL2RiT0F4WEVXSk1zOUkNCktUN1h2cEZYTm1DdGRSd2FQL2RaVVFNSHlZSFIvWG5oQ2xYTlpZWEMvWXNKaEM3RDRqOExMQ2E5OC9ZTXUxWmENCkgxdis3UWgxSnp6UVBSSjNsNHRaN0YyNkJySjNRQlhBZGZURy9wRHpCNTllMUJIcnI1ZU1VSGFiK1U2SVZvOGQNCjVyZGV0dkVGU1lBam44SFFiaWlxRktMajFUVG1kSit2anlZMWxHcG1iQ3JvV3k5a1RxODZ3VnVuM1hXMGx1NXYNCmZwWmlyVXF4VGxXRmRaYzVUaE5sSm1YMm5UV1RnNDl2SXZ3aHl1NVNyVndiUTMremtCUTR4TWxTRUVYaExaaUwNCkhZdEhQWDVuMVZKbTNBb2c5akhkUG5qQVNDbkxSN3VOSGFIZHBSYzNSUXlDNlhLQWZXeWxMRUpuUnBvaWFYdDgNCktvS01ETFk5M2RlTkF6UmRrZktsVTZsazNMWlgybFRadGxzcjY0eEc1Um16dDNTVG5kakVwcms9Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K'))
+          assert hashlib.sha256((p/'pub.der').read_bytes()).hexdigest()=='744d021443dc7c60c6fab4bf84879b04e582fe49e7de9c51354ed29bdfdbefb3'
+          if mode!='verify_only':
+              key=os.environ.get('FEED_KEY','')
+              if not key: raise SystemExit('Missing original feed key: add LUNA_OTA_PRIVATE_KEY_B64 secret (original PEM in base64, never generate replacement).')
+              (p/'key.pem').write_bytes(base64.b64decode(''.join(key.split()),validate=True))
+              actual=subprocess.check_output(['openssl','pkey','-in',str(p/'key.pem'),'-pubout','-outform','DER','-passin','pass:'])
+              assert actual==(p/'pub.der').read_bytes(),'Original R6 feed key mismatch; no publication'
+          url=os.environ['DIRECT_URL'].strip()
+          if not url:
+              token=os.environ.get('GOFILE_TOKEN','')
+              if not token: raise SystemExit('Supply a direct HTTPS ZIP URL or configure GOFILE_TOKEN for GoFile Premium direct links.')
+              # Only send owner credentials to the fixed GoFile API host; never to download servers.
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs): raise ValueError('GoFile API redirect rejected')
+              api_client=urllib.request.build_opener(NoRedirect())
+              def api(path, body=None):
+                  req=urllib.request.Request('https://api.gofile.io'+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='GET' if body is None else 'POST')
+                  try:
+                      with api_client.open(req,timeout=30) as r: obj=json.load(r)
+                  except Exception: raise SystemExit('GoFile API unavailable or Premium required. Supply a public direct HTTPS ZIP URL.')
+                  if obj.get('status')!='ok': raise SystemExit('GoFile rejected API request; public direct link or Premium required.')
+                  return obj['data']
+              folder=api('/contents/GEZWtQ7k?page=1&pageSize=100')
+              children=folder.get('children',{})
+              matches=[x for x in (children.values() if isinstance(children,dict) else children) if x.get('name')==expected['file'] and int(x.get('size',0))==expected['bytes'] and x.get('md5','').lower()=='66d786742f86dc5d52625e80c01567df']
+              assert len(matches)==1,'Exact GoFile OTA entry not found'
+              item=matches[0]; assert re.fullmatch(r'[0-9a-fA-F-]{36}',item['id'])
+              result=api('/contents/'+item['id']+'/directlinks',{})
+              url=result.get('directLink','')
+              if not url: raise SystemExit('No public direct link returned; supply direct_zip_url.')
+          # Public URL: no account credentials embedded; require HTTPS including redirects.
+          u=urllib.parse.urlsplit(url)
+          assert u.scheme=='https' and u.hostname and not u.username and not u.password and not u.fragment,'Public HTTPS URL required'
+          assert not (u.hostname in ('gofile.io','www.gofile.io') and u.path.startswith('/d/')),'GoFile sharing page is not a direct ZIP'
+          assert not any(k.lower() in ('token','authorization','password','access_token','api_key','apikey') for k,v in urllib.parse.parse_qsl(u.query)),'Do not expose account credentials in a release'
+          # No authorization or cookies are used; emulate the existing R6 updater.
+          class HTTPSOnly(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  a=urllib.parse.urlsplit(newurl)
+                  if a.scheme!='https' or a.username or a.password: raise ValueError('Unsafe redirect')
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          client=urllib.request.build_opener(HTTPSOnly())
+          f=p/'ota.zip'; h=hashlib.sha256(); n=0
+          with client.open(urllib.request.Request(url,headers={'Accept-Encoding':'identity'}),timeout=60) as response, f.open('wb') as out:
+              assert response.status==200,'R6 updater requires HTTP 200'
+              while True:
+                  b=response.read(1024*1024)
+                  if not b: break
+                  n+=len(b)
+                  assert n<=expected['bytes'],'Unexpected download size'
+                  h.update(b);out.write(b)
+          assert n==expected['bytes'] and h.hexdigest()==expected['sha256'],'Direct download does not match exact R7 OTA'
+          with zipfile.ZipFile(f) as z:
+              assert {n for n in z.namelist() if n.endswith('.img') and '/' not in n}=={'super.img'}
+              s=z.read('META-INF/com/google/android/updater-script').decode()
+              assert re.search(r'(?m)^fix_base "super" 8287944704 '+expected['source_super_sha256']+r'$',s)
+              assert '\nfix_write super\n' in s and len(re.findall(r'(?m)^fix_write ',s))==1
+              assert 'press vol' not in s.lower() and 'if $yes' not in s
+              comment=z.comment
+              assert len(comment)>6 and comment[-4:-2]==b'\xff\xff'
+              siglen,marker,commentlen=struct.unpack('<H2sH',comment[-6:]); assert commentlen==len(comment) and 6<siglen<=commentlen
+              (p/'sig.der').write_bytes(comment[-siglen:-6]); signed_len=n-commentlen-2
+              with z.open('super.img') as img: assert hashlib.file_digest(img,'sha256').hexdigest()==expected['target_super_sha256'],'Target super digest mismatch'
+          proc=subprocess.Popen(['openssl','cms','-verify','-binary','-inform','DER','-in',str(p/'sig.der'),'-content','/dev/stdin','-nointern','-certfile',str(p/'cert.pem'),'-noverify','-out','/dev/null'],stdin=subprocess.PIPE)
+          try:
+              with f.open('rb') as src:
+                  left=signed_len
+                  while left:
+                      b=src.read(min(left,1024*1024)); assert b; proc.stdin.write(b); left-=len(b)
+              proc.stdin.close(); assert proc.wait()==0,'Recovery signature mismatch'
+          except BaseException:
+              proc.kill();proc.wait();raise
+          print('Exact R7 package, source guard, target hash and R6 recovery signature verified.')
+          if mode=='verify_only': raise SystemExit(0)
+          # Explicit first-test mode permits the first device test, not a stable/device-validated claim.
+          auto=mode=='first_ota_test'
+          notes='R7 — ilk OTA adayi; cihaz testi yapilmadi. '+('Kurulum kullanici onayi gerektirir; yedek al, seyahat sonrasinda dene.' if auto else 'Yalniz indirme testi; otomatik kurulum kapali.')
+          payload={'device':'m14x','from':'2.0.0','from_build':expected['from_build'],'to_build':expected['to_build'],'version':'2.0.0','sequence':expected['sequence'],'bytes':expected['bytes'],'sha256':expected['sha256'],'source_super_sha256':expected['source_super_sha256'],'url':url,'auto_install':auto,'recovery_compatible':True,'super_only':True,'no_format_data':True,'install_method':'twrp-ors-v1','notes':notes,'device_tested':False,'release_status':'FIRST_DEVICE_TEST_CANDIDATE'}
+          b=json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode();(p/'payload').write_bytes(b)
+          subprocess.run(['openssl','dgst','-sha256','-sign',str(p/'key.pem'),'-out',str(p/'feed.sig'),str(p/'payload')],check=True)
+          subprocess.run(['openssl','pkey','-pubin','-inform','DER','-in',str(p/'pub.der'),'-out',str(p/'pub.pem')],check=True)
+          subprocess.run(['openssl','dgst','-sha256','-verify',str(p/'pub.pem'),'-signature',str(p/'feed.sig'),str(p/'payload')],check=True)
+          (p/'release.json').write_text(json.dumps({'payload':base64.b64encode(b).decode(),'signature':base64.b64encode((p/'feed.sig').read_bytes()).decode()},separators=(',',':')))
+          (p/'key.pem').unlink()
+          print('Signed R6-compatible feed generated; device_tested=false; auto_install='+str(auto))
+          PY_PUBLISH
+          if [[ "$MODE" == verify_only ]]; then exit 0; fi
+          # First publication only, or replacement of our exact R7 preview. Never overwrite another release.
+          if gh release view ota-m14x-eclipse --repo "$GITHUB_REPOSITORY" --json assets,isDraft,isPrerelease > old.json 2>/dev/null; then
+            python3 - <<'PY_EXISTING'
+          import json
+          x=json.load(open('old.json')); assert x['isPrerelease'] and not x['isDraft'],'Unexpected existing release; no overwrite'
+          assert {a['name'] for a in x['assets']}=={'release.json'},'Existing release has unexpected assets'
+          PY_EXISTING
+            mkdir previous
+            gh release download ota-m14x-eclipse --repo "$GITHUB_REPOSITORY" --pattern release.json --dir previous
+            python3 - <<'PY_OLD'
+          import json,base64,subprocess
+          x=json.load(open('previous/release.json')); b=base64.b64decode(x['payload']);s=base64.b64decode(x['signature']);open('old.payload','wb').write(b);open('old.sig','wb').write(s)
+          subprocess.run(['openssl','dgst','-sha256','-verify','pub.pem','-signature','old.sig','old.payload'],check=True)
+          r=json.loads(b); assert r['sequence']==591 and r['from_build']=='A17-R590' and r['to_build']=='A17-R591','Refusing to replace another OTA'
+          PY_OLD
+            gh release upload ota-m14x-eclipse release.json --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create ota-m14x-eclipse release.json --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'LUNA ECLIPSE R7 - first OTA test' --notes 'Experimental R6 to R7 candidate, not device validated. ROM ZIP hosted externally; only signed release.json is stored here.' --prerelease
+          fi
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 'https://github.com/bilalsungu-netizen/LUNA-OS-2/releases/download/ota-m14x-eclipse/release.json' -o served.json
+          cmp release.json served.json
+          echo 'Verified public R6 Update Center feed. ROM ZIP was not uploaded to GitHub.'
