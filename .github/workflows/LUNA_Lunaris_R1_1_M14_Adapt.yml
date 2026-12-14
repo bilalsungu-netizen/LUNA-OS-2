@@ -1,0 +1,250 @@
+name: LUNA Lunaris R1.1 - M14 Hunter and Samsung audio (review candidate)
+'on':
+  workflow_dispatch:
+    inputs:
+      recore_url:
+        description: Original ReCoreUI Revamp M146B ZIP (exact super hash checked)
+        required: true
+        type: string
+        default: https://huggingface.co/datasets/Abhinav2654/RecoreUI-Revamp/resolve/main/releases/m14x/ReCore-Revamp_8.5_SM-M146B_signed.zip
+      build_audio_candidate:
+        description: Create modified Lunaris EXT4 image with Samsung sounds (not flashable)
+        type: boolean
+        default: true
+      retain_large_candidate:
+        description: Keep compressed modified system and original boot bundle in GitHub artifact
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  adapt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      W: ${{ github.workspace }}/luna-lunaris
+      R: ${{ github.workspace }}/lunaris-report
+      RECORE_URL: ${{ inputs.recore_url }}
+      GSI_URL: https://github.com/Doze-off/Lunaris-AOSP_gsi/releases/download/2026-12-08/Lunaris-3.14-GSI_treble_arm64-ab-GAPPS-Official-20261208.img.xz
+      GSI_SHA: 21abd41bd65aba4719a469ed35113689e084ce43a316393fab572bd390f31717
+      RECORE_SUPER_SHA: bb1969354189bc1e6a8dc39b82863208636a835120ed4835e2e8dec689f6632d
+    steps:
+      - name: Prepare host and pinned tools
+        run: |
+          set -euo pipefail
+          mkdir -p "$W" "$R"
+          printf '%s\n' 'LUNARIS R1: OFFLINE REVIEW ONLY. No recovery installer, no AVB changes, no device writes. Original ECLIPSE is unaffected.' > "$R/README.txt"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq erofs-utils e2fsprogs xz-utils unzip zstd
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          python3 -c 'import shutil,os; assert shutil.disk_usage(os.environ["W"]).free>=38*2**30,"Need 38 GiB free"'
+          git init "$W/engine"
+          git -C "$W/engine" remote add origin https://github.com/KrrishJaat/ReCoreUI.git
+          git -C "$W/engine" fetch --depth=1 origin 26f16143e83cd30a490ad06bd952d469327dabed
+          git -C "$W/engine" checkout --detach FETCH_HEAD
+          test "$(git -C "$W/engine" rev-parse HEAD)" = 26f16143e83cd30a490ad06bd952d469327dabed
+          chmod +x "$W/engine/prebuilts/android-tools/"{lpunpack,simg2img}
+      - name: Fetch exact GApps GSI and original ReCoreUI
+        run: |
+          set -euo pipefail
+          cd "$W"
+          curl -fL --proto '=https' --proto-redir '=https' --retry 3 -o lunaris.xz "$GSI_URL"
+          printf '%s  %s\n' "$GSI_SHA" lunaris.xz | sha256sum -c -
+          xz -t lunaris.xz
+          xz -d lunaris.xz
+          mv lunaris lunaris.img
+          if [[ $(od -An -tx1 -N4 lunaris.img | tr -d ' \n') == 3aff26ed ]]; then engine/prebuilts/android-tools/simg2img lunaris.img lunaris.raw; mv lunaris.raw lunaris.img; fi
+          curl -fL --proto '=https' --proto-redir '=https' --retry 3 -o recore.zip "$RECORE_URL"
+          sha256sum lunaris.img recore.zip > "$R/input-sha256.txt"
+      - name: Extract original Hunter boot bundle and verify exact source super
+        run: |
+          set -euo pipefail
+          cd "$W"
+          python3 - <<'PY_EXTRACT'
+          import os,zipfile,shutil,hashlib,json,re
+          from pathlib import Path
+          r=Path(os.environ['R']); b=Path('boot-original');b.mkdir()
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          with zipfile.ZipFile('recore.zip') as z:
+              names=[i for i in z.infolist() if not i.is_dir()]
+              (r/'recore-zip-entries.txt').write_text('\n'.join(f'{x.file_size} {x.filename}' for x in names)+'\n')
+              rows=[]
+              for name in ('super','boot','vendor_boot','init_boot','dtbo','vbmeta','vbmeta_system','vbmeta_vendor'):
+                  match=[i for i in names if Path(i.filename).name in (name+'.img',name+'.img.lz4',name+'.bin')]
+                  if len(match)!=1:
+                      rows.append({'partition':name,'found':len(match)});continue
+                  i=match[0]; out=Path('super.img') if name=='super' else b/Path(i.filename).name
+                  assert not (name=='super' and i.filename.endswith('.lz4')),'Compressed super unsupported'
+                  with z.open(i) as f,out.open('xb') as d:shutil.copyfileobj(f,d,8*1024**2)
+                  rows.append({'partition':name,'zip_entry':i.filename,'bytes':out.stat().st_size,'sha256':sha(out)})
+              assert Path('super.img').is_file(),'No unique super image'
+              (r/'original-boot-inventory.json').write_text(json.dumps(rows,indent=2))
+          PY_EXTRACT
+          if [[ $(od -An -tx1 -N4 super.img | tr -d ' \n') == 3aff26ed ]]; then engine/prebuilts/android-tools/simg2img super.img super.raw; mv super.raw super.img; fi
+          printf '%s  %s\n' "$RECORE_SUPER_SHA" super.img | sha256sum -c -
+          rm recore.zip
+          mkdir parts
+          engine/prebuilts/android-tools/lpunpack super.img parts
+          test -s parts/system.img; test -s parts/vendor.img
+          sha256sum parts/*.img > "$R/recore-partitions-sha256.txt"
+          rm super.img
+      - name: Fetch pinned M14 IMS source and check platform signing requirements
+        run: |
+          set -euo pipefail
+          cd "$W"
+          for spec in 'ims goofyshwetank/ims 14c8ec0a7685fd0fb816dead20fae39053d61637' 'm14 MrPankaj24/android_device_samsung_m14x 16c69a77710e0668f7b10a0ea2fc23537fc85e26' 'm14a17 MrPankaj24/android_device_samsung_m14x-android-17 8d21473c347763d27020293e0dd4c529393bdf7d'; do
+            read -r dir repo sha <<< "$spec"
+            git init "$dir"; git -C "$dir" remote add origin "https://github.com/$repo.git"
+            git -C "$dir" fetch --depth=1 origin "$sha"; git -C "$dir" checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+            printf '%s %s\n' "$repo" "$sha" >> "$R/source-commits.txt"
+          done
+          cp ims/Android.bp "$R/PhhIms-Android.bp.txt"
+          cp ims/app/src/main/AndroidManifest.xml "$R/PhhIms-AndroidManifest.xml.txt"
+          cp m14/patches/PhhIms/*.patch "$R/"
+          cp m14/configs/permissions/privapp-permissions-me.phh.ims.xml "$R/"
+          cp m14a17/configs/audio/mixer_paths.xml "$R/m14a17-mixer-reference.xml" || true
+          grep -nE 'platform|privileged|PhhImsOverlay' ims/Android.bp > "$R/ims-signing-requirements.txt"
+          grep -nE 'sharedUserId|BIND_IMS_SERVICE' ims/app/src/main/AndroidManifest.xml >> "$R/ims-signing-requirements.txt"
+      - name: Inspect Lunaris IMS and Samsung audio and construct actual audio candidate
+        env:
+          BUILD_AUDIO: ${{ inputs.build_audio_candidate }}
+        run: |
+          set -euo pipefail
+          cd "$W"
+          mkdir -p gsi-mount sec-mount vendor-mount
+          cleanup(){ for m in gsi-mount sec-mount vendor-mount; do if mountpoint -q "$m"; then sudo umount "$m"; fi; done; }
+          trap cleanup EXIT
+          fs=$(blkid -p -s TYPE -o value lunaris.img)
+          echo "$fs" > "$R/gsi-filesystem.txt"
+          sudo mount -o loop,ro,nosuid,nodev,noexec lunaris.img gsi-mount
+          sudo mount -o loop,ro,nosuid,nodev,noexec parts/system.img sec-mount
+          sudo mount -o loop,ro,nosuid,nodev,noexec parts/vendor.img vendor-mount
+          cat > inspect.py <<'PY_INSPECT'
+          import os,sys,json,stat,hashlib,subprocess,shutil
+          from pathlib import Path
+          r=Path(os.environ['R']); g=Path('gsi-mount'); sec=Path('sec-mount'); v=Path('vendor-mount')
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def regular(p,root):
+              return p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(root.resolve())
+          def find_media(root):
+              matches=[p for p in (root/'system/media/audio',root/'media/audio') if p.is_dir() and p.resolve().is_relative_to(root.resolve())]
+              assert len(matches)==1,f'Audio directory ambiguous or missing: {root}'
+              return matches[0]
+          apks=[]; sdk=Path(os.environ.get('ANDROID_HOME','/usr/local/lib/android/sdk'))
+          aapt=sorted(sdk.glob('build-tools/*/aapt2'));signers=sorted(sdk.glob('build-tools/*/apksigner'))
+          assert aapt and signers,'Android build tools unavailable'
+          for p in g.rglob('*.apk'):
+              if not regular(p,g) or not any(x in p.name.lower() for x in ('ims','telephony','framework-res','services','carrierconfig')):continue
+              result=subprocess.run([str(aapt[-1]),'dump','badging',str(p)],capture_output=True,text=True)
+              cert=subprocess.run([str(signers[-1]),'verify','--print-certs',str(p)],capture_output=True,text=True)
+              manifest=subprocess.run([str(aapt[-1]),'dump','xmltree','--file','AndroidManifest.xml',str(p)],capture_output=True,text=True)
+              apks.append({'path':str(p.relative_to(g)),'sha256':sha(p),'package':next((x for x in result.stdout.splitlines() if x.startswith('package:')),''),'certificates':[x for x in cert.stdout.splitlines() if 'SHA-256 digest' in x],'signature_verified':cert.returncode==0,'ims_manifest_lines':[x.strip() for x in manifest.stdout.splitlines() if any(y in x for y in ('sharedUserId','BIND_IMS_SERVICE','ImsService','MMTEL_FEATURE'))]})
+          (r/'lunaris-ims-inventory.json').write_text(json.dumps(apks,indent=2))
+          props=[]
+          for root in (g,v):
+              for p in root.rglob('*.prop'):
+                  if regular(p,root) and p.stat().st_size<2**20:
+                      for line in p.read_text(errors='replace').splitlines():
+                          if any(x in line.lower() for x in ('ims','volte','vowifi','iwlan','audio.')):props.append({'file':str(p),'line':line})
+          (r/'ims-audio-properties.json').write_text(json.dumps(props,indent=2))
+          audio=[]; dest=r/'original-vendor-audio';dest.mkdir()
+          for p in (v/'etc').rglob('*'):
+              if not regular(p,v) or p.stat().st_size>8*2**20:continue
+              n=p.name.lower()
+              if p.suffix.lower() not in ('.xml','.conf','.txt') or not any(x in n for x in ('audio','mixer','sound','volume')):continue
+              rel=p.relative_to(v); target=dest/rel; target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(p,target)
+              audio.append({'path':str(rel),'sha256':sha(p),'mode':oct(p.stat().st_mode),'uid':p.stat().st_uid,'gid':p.stat().st_gid})
+          (r/'samsung-vendor-audio.json').write_text(json.dumps(audio,indent=2))
+          assert audio,'No vendor audio configs found'
+          source=find_media(sec); target=find_media(g)
+          stage=Path('samsung-sounds');stage.mkdir(); plan=[]
+          for group in ('alarms','notifications','ringtones'):
+              src=source/group; dst=target/group
+              if not src.is_dir() or not dst.is_dir():continue
+              reference=next((q for q in sorted(dst.iterdir()) if regular(q,g) and q.suffix.lower() in ('.ogg','.wav','.mp3')),None)
+              if reference is None:continue
+              label=os.getxattr(reference,'security.selinux',follow_symlinks=False)
+              assert label.startswith(b'u:object_r:'),'Missing Android file label'
+              for q in sorted(src.iterdir()):
+                  if not regular(q,sec) or q.suffix.lower() not in ('.ogg','.wav','.mp3') or q.stat().st_size>20*2**20:continue
+                  name='Samsung_'+q.name
+                  if (dst/name).exists() or (dst/name).is_symlink():continue
+                  s=stage/group/name;s.parent.mkdir(exist_ok=True);shutil.copyfile(q,s)
+                  plan.append({'source':str(s),'dest':str((dst/name).relative_to(g)),'sha256':sha(q),'mode':stat.S_IMODE(reference.stat().st_mode),'uid':reference.stat().st_uid,'gid':reference.stat().st_gid,'label_hex':label.hex()})
+          (r/'samsung-sound-plan.json').write_text(json.dumps(plan,indent=2))
+          assert plan,'No compatible Samsung media audio found'
+          (r/'r1-inspection.json').write_text(json.dumps({'gsi_ims_apks':len(apks),'samsung_audio_configs':len(audio),'samsung_sounds_staged':len(plan),'ims_imported':False,'vendor_modified':False,'kernel_modified':False,'flashable':False},indent=2))
+          PY_INSPECT
+          sudo --preserve-env=R,ANDROID_HOME python3 inspect.py
+          sudo umount gsi-mount
+          if [[ "$BUILD_AUDIO" != true ]]; then exit 0; fi
+          if [[ "$fs" != ext4 ]]; then echo 'GSI not EXT4; no unsafe rewrite' > "$R/candidate-blocker.txt"; exit 0; fi
+          # Keep untouched GSI. Work on a disposable copy only, never on a device.
+          cp --reflink=auto lunaris.img lunaris-Samsung-audio.REVIEW.img
+          img=lunaris-Samsung-audio.REVIEW.img
+          # Refuse an AVB-footer image rather than altering a signed container silently.
+          python3 - "$img" <<'PY_AVB'
+          import sys
+          with open(sys.argv[1],'rb') as f:
+              f.seek(-64,2);assert f.read(4)!=b'AVBf','AVB footer present; offline resign/repack required'
+          PY_AVB
+          sudo mount -o loop,rw,nosuid,nodev,noexec "$img" gsi-mount
+          sudo --preserve-env=R python3 - <<'PY_COPY'
+          import os,json,shutil,hashlib
+          from pathlib import Path
+          r=Path(os.environ['R']);root=Path('gsi-mount'); plan=json.loads((r/'samsung-sound-plan.json').read_text())
+          need=sum(Path(x['source']).stat().st_size for x in plan)
+          assert shutil.disk_usage(root).free>need+16*2**20,'Not enough ext4 free space; no resize performed'
+          for x in plan:
+              p=root/x['dest'];assert p.parent.resolve().is_relative_to(root.resolve()) and not p.exists() and not p.is_symlink()
+              with open(x['source'],'rb') as a,p.open('xb') as b:shutil.copyfileobj(a,b)
+              os.chown(p,x['uid'],x['gid']);os.chmod(p,x['mode']);os.setxattr(p,'security.selinux',bytes.fromhex(x['label_hex']))
+              assert hashlib.sha256(p.read_bytes()).hexdigest()==x['sha256']
+          PY_COPY
+          sync; sudo umount gsi-mount
+          sudo e2fsck -fn "$img"
+          sudo mount -o loop,ro,nosuid,nodev,noexec "$img" gsi-mount
+          sudo --preserve-env=R python3 - <<'PY_VERIFY'
+          import os,json,hashlib,stat
+          from pathlib import Path
+          r=Path(os.environ['R']);root=Path('gsi-mount');plan=json.loads((r/'samsung-sound-plan.json').read_text())
+          for x in plan:
+              p=root/x['dest'];s=p.stat();assert hashlib.sha256(p.read_bytes()).hexdigest()==x['sha256'];assert (s.st_uid,s.st_gid,stat.S_IMODE(s.st_mode))==(x['uid'],x['gid'],x['mode']);assert os.getxattr(p,'security.selinux').hex()==x['label_hex']
+          (r/'audio-candidate-verified.json').write_text(json.dumps({'copied_and_readback_verified':len(plan),'runtime_verified':False,'flashable':False},indent=2))
+          PY_VERIFY
+          sudo umount gsi-mount
+          sha256sum "$img" > "$R/audio-candidate-sha256.txt"
+      - name: Retain review images only on explicit opt-in
+        if: ${{ inputs.retain_large_candidate }}
+        run: |
+          set -euo pipefail
+          cd "$W"
+          mkdir -p large-review
+          if [[ -f "$R/audio-candidate-verified.json" ]]; then zstd -T2 -3 lunaris-Samsung-audio.REVIEW.img -o large-review/system.REVIEW.img.zst; fi
+          # Original boot payload is not a recommendation to flash; preserve exactly.
+          cp -a boot-original large-review/
+          printf '%s\n' 'NOT FLASHABLE: GSI system and original ReCore boot references. No installer, AVB or IMS platform signing validated.' > large-review/README.txt
+          (cd large-review; find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+      - name: Upload optional large non-flashable candidate
+        if: ${{ inputs.retain_large_candidate }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUNA-LUNARIS-R1-IMAGE-NOT-FLASHABLE
+          path: ${{ github.workspace }}/luna-lunaris/large-review
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload result and source evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LUNA-LUNARIS-R1-RESULT-NOT-FLASHABLE
+          path: ${{ github.workspace }}/lunaris-report
+          retention-days: 14
+          if-no-files-found: warn
